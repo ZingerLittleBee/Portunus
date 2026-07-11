@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::clients::StatusWaiters;
 use crate::state::AppState;
@@ -338,17 +338,34 @@ async fn handle_client_message(
             let entries = report.stats.len();
             for entry in report.stats {
                 let rule_id = RuleId(entry.rule_id);
+                // 016 US2 (T024, DELTA 5): stats-ingestion gate. An
+                // entry for a rule the server no longer knows (retired
+                // between the client's send and arrival) or that belongs
+                // to a DIFFERENT client is dropped before it can touch
+                // the aggregator / cache — no `_unknown` fallback series
+                // is minted. Tracing-only, mirroring the data-plane
+                // reject invariant (never the SQLite audit ring).
+                let Some(rule) = state.rules.get(rule_id).await else {
+                    debug!(
+                        event = "stats.unknown_rule_rejected",
+                        client_name = %identity.client_name,
+                        rule_id = entry.rule_id,
+                    );
+                    continue;
+                };
+                if rule.client_id != identity.client_id {
+                    warn!(
+                        event = "stats.wrong_client_rejected",
+                        client_name = %identity.client_name,
+                        rule_owner = %rule.client_name,
+                        rule_id = entry.rule_id,
+                    );
+                    continue;
+                }
                 // 005-multi-user-rbac T045: thread the rule's owner
                 // user_id through the metrics path so the per-rule
-                // collectors carry an `owner` label. If the rule was
-                // removed between the StatsReport leaving the client
-                // and arriving here, the lookup misses — fall back to
-                // `_unknown` so cardinality stays bounded.
-                let owner = state
-                    .rules
-                    .get(rule_id)
-                    .await
-                    .map_or_else(|| "_unknown".to_string(), |r| r.owner_user_id.to_string());
+                // collectors carry an `owner` label.
+                let owner = rule.owner_user_id.to_string();
                 // 013-traffic-quotas B2: feed the per-(user, client)
                 // aggregator with the same cumulative readings. The
                 // aggregator computes its own deltas (independent of
@@ -573,6 +590,11 @@ async fn replay_rules_for_client(
     identity: &ClientIdentity,
     outbound: &OutboundSender,
 ) {
+    // 016 US2 (T023): the list-read and the replay sends form one
+    // critical section under the client's deployment lock — a
+    // concurrent retirement can then never enqueue its REMOVE between
+    // our read and our re-push of the same rule.
+    let _deploy_guard = state.deploy_locks.acquire(identity.client_id).await;
     // 015-client-stable-id (T015): replay by the stable id so a renamed
     // client still receives every rule it owns on reconnect.
     let rules = state.rules.list(Some(&identity.client_id)).await;
@@ -587,7 +609,14 @@ async fn replay_rules_for_client(
         .map_or_else(HashSet::new, |c| c.supported_protocols.clone());
     let client_version = state.clients.client_version_of(&identity.client_id).await;
     for rule in rules {
-        if !matches!(rule.state, crate::rules::RuleState::Active) {
+        // 016 US2 FR-010 (DELTA 3): Pending rules replay too — a push
+        // that never got its ack (timeout, send failure, restart) is
+        // re-delivered instead of stranded. Failed stays parked for
+        // operator intervention.
+        if !matches!(
+            rule.state,
+            crate::rules::RuleState::Active | crate::rules::RuleState::Pending
+        ) {
             continue;
         }
         if let Err(reason) = replay_gate_reason(&rule, &caps, client_version.as_deref()) {
@@ -598,11 +627,21 @@ async fn replay_rules_for_client(
             continue;
         }
         let _ = state.rules.mark_pending(rule.id).await;
-        if let Some(updated) = state.rules.get(rule.id).await {
+        // 016 US2 (T021, research.md R-002): the replay mints a FRESH
+        // attempt and persists it before the send — this supersedes the
+        // pre-reconnect attempt, so its late/stale status frames bounce
+        // off the fence (the old `replay-{ulid}` id was never persisted
+        // and could not fence anything).
+        let attempt_id = crate::deployment::attempt::mint();
+        if let Ok(updated) = state
+            .rules
+            .set_current_attempt(rule.id, attempt_id.clone())
+            .await
+        {
             let _ = state.rule_store.upsert_rule(&updated);
             let msg = ServerMessage {
                 payload: Some(server_message::Payload::RuleUpdate(RuleUpdate {
-                    request_id: format!("replay-{}", ulid::Ulid::new()),
+                    request_id: attempt_id,
                     action: RuleAction::Push as i32,
                     rule: Some(proto_rule_from_rule(&updated)),
                 })),
@@ -838,6 +877,23 @@ async fn apply_unsolicited_rule_status(
         );
         return;
     }
+    // 016 US2 FR-008/FR-009 (DELTA 2): the attempt fence. A status frame
+    // only mutates state when its request_id equals the PERSISTED current
+    // attempt — anything else is a late echo of a superseded deploy
+    // (pre-reconnect push, pre-restart replay) and is dropped with
+    // bounded tracing. `None` means no attempt is in flight (legacy
+    // pre-upgrade row), which rejects everything until the next deploy
+    // or replay mints one.
+    if existing.current_attempt_id.as_deref() != Some(status.request_id.as_str()) {
+        info!(
+            event = "deployment.stale_status_rejected",
+            client_name = %identity.client_name,
+            request_id = %status.request_id,
+            current_attempt_id = existing.current_attempt_id.as_deref().unwrap_or(""),
+            rule_id = status.rule_id,
+        );
+        return;
+    }
     let outcome = portunus_proto::v1::ActivationOutcome::try_from(status.outcome)
         .unwrap_or(portunus_proto::v1::ActivationOutcome::Unspecified);
     match outcome {
@@ -1039,6 +1095,7 @@ mod tests {
             health_check_interval_secs: None,
             sni_pattern: None,
             rate_limit: None,
+            current_attempt_id: None,
         };
         state.rules.hydrate(vec![rule.clone()]).await;
 
@@ -1088,6 +1145,7 @@ mod tests {
             health_check_interval_secs: None,
             sni_pattern: None,
             rate_limit: None,
+            current_attempt_id: None,
         };
         state.rules.hydrate(vec![rule]).await;
 
@@ -1111,8 +1169,10 @@ mod tests {
         }
     }
 
+    // 016 US2 FR-010 (DELTA 3): Failed rules stay parked; Pending rules
+    // replay under a freshly minted attempt id.
     #[tokio::test]
-    async fn replay_rules_skips_non_active_rules() {
+    async fn replay_rules_skips_failed_but_replays_pending() {
         let state = build_state();
         let (identity, outbound, mut rx) =
             register_client(&state, "edge-replay-skip", "0.10.0").await;
@@ -1146,6 +1206,7 @@ mod tests {
                     health_check_interval_secs: None,
                     sni_pattern: None,
                     rate_limit: None,
+                    current_attempt_id: None,
                 },
                 crate::rules::Rule {
                     id: portunus_core::RuleId(10),
@@ -1171,17 +1232,34 @@ mod tests {
                     health_check_interval_secs: None,
                     sni_pattern: None,
                     rate_limit: None,
+                    current_attempt_id: None,
                 },
             ])
             .await;
 
         replay_rules_for_client(&state, &identity, &outbound).await;
 
+        // Exactly ONE update replays: the Pending rule (10). Failed (9)
+        // stays parked.
+        let first = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+            .await
+            .expect("Pending rule must replay (FR-010)")
+            .expect("channel open")
+            .expect("ok frame");
+        let update = match first.payload {
+            Some(server_message::Payload::RuleUpdate(u)) => u,
+            other => panic!("expected RuleUpdate, got {other:?}"),
+        };
+        assert_eq!(update.rule.as_ref().expect("rule body").rule_id, 10);
+        assert!(
+            !update.request_id.is_empty(),
+            "replay must carry a minted attempt id"
+        );
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                 .await
                 .is_err(),
-            "non-active rules should not replay"
+            "Failed rule must not replay"
         );
         assert!(matches!(
             state
@@ -1192,15 +1270,19 @@ mod tests {
                 .state,
             crate::rules::RuleState::Failed { .. }
         ));
-        assert!(matches!(
-            state
-                .rules
-                .get(portunus_core::RuleId(10))
-                .await
-                .expect("pending rule")
-                .state,
-            crate::rules::RuleState::Pending
-        ));
+        let pending = state
+            .rules
+            .get(portunus_core::RuleId(10))
+            .await
+            .expect("pending rule");
+        assert!(matches!(pending.state, crate::rules::RuleState::Pending));
+        // The minted attempt is the fence for the replayed rule and
+        // matches what went on the wire.
+        assert_eq!(
+            pending.current_attempt_id.as_deref(),
+            Some(update.request_id.as_str()),
+            "replay attempt must be recorded on the rule"
+        );
     }
 
     #[tokio::test]
@@ -1235,6 +1317,7 @@ mod tests {
                 health_check_interval_secs: None,
                 sni_pattern: None,
                 rate_limit: None,
+                current_attempt_id: None,
             }])
             .await;
 

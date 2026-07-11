@@ -42,7 +42,6 @@ pub enum RuleState {
     Pending,
     Active,
     Failed { reason: String },
-    Removed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +138,19 @@ pub struct Rule {
     /// last-known `Hello.client_version` is `< 0.11.0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<portunus_core::RateLimit>,
+
+    /// 016-deployment-roster-foundations US2 (research.md R-002): ULID
+    /// of the single in-flight deployment attempt for this rule. Every
+    /// deploy/replay mints a fresh id, persists it, and stamps it as
+    /// the wire `request_id`; status reports whose id does not match
+    /// are late/stale and get rejected (FR-008/FR-009). `None` only
+    /// for pre-upgrade rows until their next deploy or replay.
+    ///
+    /// `skip_serializing` (not `..._if None`): the fence is internal —
+    /// `/v1/rules` serializes `Rule` directly and FR-015 freezes that
+    /// surface outside the six documented deltas.
+    #[serde(default, skip_serializing)]
+    pub current_attempt_id: Option<String>,
 }
 
 impl crate::operator::rbac::HasOwner for Rule {
@@ -237,9 +249,6 @@ pub enum RuleStoreError {
 
     #[error("rule_not_found")]
     NotFound,
-
-    #[error("invalid_state_transition")]
-    InvalidTransition,
 
     /// Pushed range size exceeds the operator-configured cap (FR-008).
     #[error("exceeds_cap: requested={requested} cap={cap}")]
@@ -525,9 +534,11 @@ impl ServerRuleStore {
                     if existing.protocol != protocol {
                         continue;
                     }
-                    if !matches!(existing.state, RuleState::Active | RuleState::Failed { .. }) {
-                        continue;
-                    }
+                    // 016 US2 AS4 (T023): every lifecycle state reserves
+                    // its range. Pending is a durable deployment intent
+                    // now (no delete-on-send-failure, replay-on-
+                    // reconnect), so a concurrent overlapping push must
+                    // lose here instead of minting a duplicate row.
                     let existing_range = existing.listen_range();
                     if !existing_range.overlaps(listen) {
                         continue;
@@ -668,6 +679,9 @@ impl ServerRuleStore {
             // operator HTTP handler land here. None on a legacy push
             // preserves the v0.10 hot path byte-for-byte.
             rate_limit,
+            // Minted by the deployment path right before the wire send
+            // (016 US2, T019) — the index row starts without one.
+            current_attempt_id: None,
         };
         guard
             .by_client_listen_start
@@ -683,9 +697,6 @@ impl ServerRuleStore {
     pub async fn mark_active(&self, id: RuleId) -> Result<(), RuleStoreError> {
         let mut guard = self.inner.write().await;
         let rule = guard.rules.get_mut(&id).ok_or(RuleStoreError::NotFound)?;
-        if matches!(rule.state, RuleState::Removed) {
-            return Err(RuleStoreError::InvalidTransition);
-        }
         rule.state = RuleState::Active;
         rule.last_state_change_at = Utc::now();
         Ok(())
@@ -694,9 +705,6 @@ impl ServerRuleStore {
     pub async fn mark_failed(&self, id: RuleId, reason: String) -> Result<(), RuleStoreError> {
         let mut guard = self.inner.write().await;
         let rule = guard.rules.get_mut(&id).ok_or(RuleStoreError::NotFound)?;
-        if matches!(rule.state, RuleState::Removed) {
-            return Err(RuleStoreError::InvalidTransition);
-        }
         rule.state = RuleState::Failed { reason };
         rule.last_state_change_at = Utc::now();
         Ok(())
@@ -705,12 +713,24 @@ impl ServerRuleStore {
     pub async fn mark_pending(&self, id: RuleId) -> Result<(), RuleStoreError> {
         let mut guard = self.inner.write().await;
         let rule = guard.rules.get_mut(&id).ok_or(RuleStoreError::NotFound)?;
-        if matches!(rule.state, RuleState::Removed) {
-            return Err(RuleStoreError::InvalidTransition);
-        }
         rule.state = RuleState::Pending;
         rule.last_state_change_at = Utc::now();
         Ok(())
+    }
+
+    /// 016 US2 (T019, research.md R-002): stamp the deployment-attempt
+    /// fence on the in-memory row. Returns the updated rule so the
+    /// caller persists the same snapshot it is about to put on the
+    /// wire — the persisted id is what status fencing compares against.
+    pub async fn set_current_attempt(
+        &self,
+        id: RuleId,
+        attempt_id: String,
+    ) -> Result<Rule, RuleStoreError> {
+        let mut guard = self.inner.write().await;
+        let rule = guard.rules.get_mut(&id).ok_or(RuleStoreError::NotFound)?;
+        rule.current_attempt_id = Some(attempt_id);
+        Ok(rule.clone())
     }
 
     /// Remove the rule and free its conflict-index entry. Returns
@@ -1435,6 +1455,7 @@ mod tests {
             health_check_interval_secs: None,
             sni_pattern: None,
             rate_limit: None,
+            current_attempt_id: None,
         }
     }
 
@@ -1527,49 +1548,6 @@ mod tests {
         store.mark_pending(r.id).await.unwrap();
         let after = store.get(r.id).await.unwrap();
         assert!(matches!(after.state, RuleState::Pending));
-    }
-
-    /// Once a rule is in the `Removed` terminal state, every transition
-    /// helper refuses with `InvalidTransition`. We force the state by
-    /// hydrating a pre-built `Removed` rule (the public push path never
-    /// yields `Removed`).
-    async fn store_with_removed_rule() -> (ServerRuleStore, RuleId) {
-        let store = ServerRuleStore::new();
-        let mut rule = fixture_rule();
-        rule.id = RuleId(7);
-        rule.listen_port_end = None;
-        rule.target_port_end = None;
-        rule.state = RuleState::Removed;
-        let id = rule.id;
-        store.hydrate(vec![rule]).await;
-        (store, id)
-    }
-
-    #[tokio::test]
-    async fn mark_active_on_removed_is_invalid_transition() {
-        let (store, id) = store_with_removed_rule().await;
-        assert!(matches!(
-            store.mark_active(id).await,
-            Err(RuleStoreError::InvalidTransition)
-        ));
-    }
-
-    #[tokio::test]
-    async fn mark_failed_on_removed_is_invalid_transition() {
-        let (store, id) = store_with_removed_rule().await;
-        assert!(matches!(
-            store.mark_failed(id, "x".into()).await,
-            Err(RuleStoreError::InvalidTransition)
-        ));
-    }
-
-    #[tokio::test]
-    async fn mark_pending_on_removed_is_invalid_transition() {
-        let (store, id) = store_with_removed_rule().await;
-        assert!(matches!(
-            store.mark_pending(id).await,
-            Err(RuleStoreError::InvalidTransition)
-        ));
     }
 
     // --- update_rate_limit ---

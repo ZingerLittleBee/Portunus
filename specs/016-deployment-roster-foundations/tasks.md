@@ -61,14 +61,14 @@ priority order for a process reason: US4 (characterization) MUST land first
 
 **Independent test**: acceptance scenarios US2 AS1–AS5; SC-003 via T025.
 
-- [ ] T018 [US2] Additive migration (next free refinery version at land time; V016 if roster lands first): `rules.current_attempt_id TEXT NULL`, narrow `state_kind` CHECK to pending/active/failed, purge legacy `removed` rows; read/write in `crates/portunus-server/src/store/rule_store.rs` (research.md R-002/R-009)
-- [ ] T019 [US2] Attempt minting in `crates/portunus-server/src/deployment/attempt.rs` + push paths in `operator/cli.rs`: persist fresh attempt id before enqueueing the client message (single- and multi-target push)
-- [ ] T020 [US2] Status fencing in `crates/portunus-server/src/grpc/service.rs` (`apply_unsolicited_rule_status` + waiter path): apply only on `rule_id`+`client_id`+`request_id` match with the persisted attempt; bounded tracing on rejection
-- [ ] T021 [US2] Reconnect replay in `crates/portunus-server/src/grpc/service.rs` (`replay_rules_for_client`): include Pending rules, persist the minted attempt id before send (replaces the unpersisted `replay-` ULID)
-- [ ] T022 [US2] Remove delete-on-send-failure in `crates/portunus-server/src/operator/cli.rs` (both push paths): rule stays Pending on send error
-- [ ] T023 [US2] Per-client overlap serialization: move overlap-check + durable reservation behind a per-client guard in `crates/portunus-server/src/deployment/mod.rs` (seam at `rules.rs` `push_range`)
-- [ ] T024 [US2] Stats-ingestion gate in `crates/portunus-server/src/grpc/service.rs` (StatsReport path): reject unknown rule id / client mismatch before aggregator or cache writes; no `_unknown`-owner fallback series (delta 5)
-- [ ] T025 [US2] Flip characterization test-first: rewrite the `DELTA(2)`/`DELTA(3)`/`DELTA(4)` pins in `characterization_status.rs` to the new contract and see them fail (red) BEFORE landing T020–T022 in the same change (Constitution III); add randomized delay/reorder race suite via the control client (SC-003); concurrent overlapping-push race test (US2 AS4, exercises T023); stats-gate delta test for T024
+- [X] T018 [US2] Additive migration (next free refinery version at land time; V016 if roster lands first): `rules.current_attempt_id TEXT NULL`, narrow `state_kind` CHECK to pending/active/failed, purge legacy `removed` rows; read/write in `crates/portunus-server/src/store/rule_store.rs` (research.md R-002/R-009)
+- [X] T019 [US2] Attempt minting in `crates/portunus-server/src/deployment/attempt.rs` + push paths in `operator/cli.rs`: persist fresh attempt id before enqueueing the client message (single- and multi-target push)
+- [X] T020 [US2] Status fencing in `crates/portunus-server/src/grpc/service.rs` (`apply_unsolicited_rule_status` + waiter path): apply only on `rule_id`+`client_id`+`request_id` match with the persisted attempt; bounded tracing on rejection
+- [X] T021 [US2] Reconnect replay in `crates/portunus-server/src/grpc/service.rs` (`replay_rules_for_client`): include Pending rules, persist the minted attempt id before send (replaces the unpersisted `replay-` ULID)
+- [X] T022 [US2] Remove delete-on-send-failure in `crates/portunus-server/src/operator/cli.rs` (both push paths): rule stays Pending on send error
+- [X] T023 [US2] Per-client overlap serialization: move overlap-check + durable reservation behind a per-client guard in `crates/portunus-server/src/deployment/mod.rs` (seam at `rules.rs` `push_range`)
+- [X] T024 [US2] Stats-ingestion gate in `crates/portunus-server/src/grpc/service.rs` (StatsReport path): reject unknown rule id / client mismatch before aggregator or cache writes; no `_unknown`-owner fallback series (delta 5)
+- [X] T025 [US2] Flip characterization test-first: rewrite the `DELTA(2)`/`DELTA(3)`/`DELTA(4)` pins in `characterization_status.rs` to the new contract and see them fail (red) BEFORE landing T020–T022 in the same change (Constitution III); add randomized delay/reorder race suite via the control client (SC-003); concurrent overlapping-push race test (US2 AS4, exercises T023); stats-gate delta test for T024
 
 **Checkpoint**: status integrity deliverable; `/v1` suite untouched except delta tests.
 

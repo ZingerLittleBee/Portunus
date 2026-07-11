@@ -181,6 +181,10 @@ pub async fn uncovered_rules(
 pub async fn execute(state: &AppState, batch: CommittedRetirementBatch) {
     for entry in &batch.entries {
         let rule = &entry.rule;
+        // 016 US2 (T023): index removal and the REMOVE enqueue happen
+        // under the client's deployment lock so a concurrent push or
+        // reconnect replay can never slot a frame between them.
+        let _deploy_guard = state.deploy_locks.acquire(rule.client_id).await;
         // The manual path claims the in-memory row up front (its 404
         // gate), so a miss here is normal for it; for cascades a miss
         // means the rule was already retired concurrently (FR-016).

@@ -656,7 +656,6 @@ async fn post_rules(
         crate::rules::RuleState::Pending => "Pending".to_string(),
         crate::rules::RuleState::Active => "Active".to_string(),
         crate::rules::RuleState::Failed { reason } => format!("Failed:{reason}"),
-        crate::rules::RuleState::Removed => "Removed".to_string(),
     };
     Ok((
         StatusCode::CREATED,
@@ -850,7 +849,6 @@ async fn push_multi_target(
         crate::rules::RuleState::Pending => "Pending".to_string(),
         crate::rules::RuleState::Active => "Active".to_string(),
         crate::rules::RuleState::Failed { reason } => format!("Failed:{reason}"),
-        crate::rules::RuleState::Removed => "Removed".to_string(),
     };
     Ok((
         StatusCode::CREATED,
@@ -955,7 +953,6 @@ async fn push_legacy_with_sni(
         crate::rules::RuleState::Pending => "Pending".to_string(),
         crate::rules::RuleState::Active => "Active".to_string(),
         crate::rules::RuleState::Failed { reason } => format!("Failed:{reason}"),
-        crate::rules::RuleState::Removed => "Removed".to_string(),
     };
     Ok((
         StatusCode::CREATED,
@@ -1319,7 +1316,6 @@ async fn put_rule(
             crate::rules::RuleState::Pending => "Pending".to_string(),
             crate::rules::RuleState::Active => "Active".to_string(),
             crate::rules::RuleState::Failed { reason } => format!("Failed:{reason}"),
-            crate::rules::RuleState::Removed => "Removed".to_string(),
         },
         target_host: updated.target_host.clone(),
         prefer_ipv6: updated.prefer_ipv6.unwrap_or(false),

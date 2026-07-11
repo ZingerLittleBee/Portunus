@@ -797,7 +797,6 @@ fn render_rules_text(rules: &[Rule]) -> String {
             RuleState::Pending => "pending".to_string(),
             RuleState::Active => "active".to_string(),
             RuleState::Failed { reason } => format!("failed:{reason}"),
-            RuleState::Removed => "removed".to_string(),
         };
         let proxy = r
             .targets_view()
