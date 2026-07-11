@@ -912,11 +912,34 @@ fn handle_server_message(
                 // Removed event is idempotent in `relay_status`.
                 let _ = status_tx.try_send(RuleStatusEvent::Removed { rule_id });
             } else {
+                // 016 US1 (FR-004/FR-016): the server now expects a
+                // confirmed removal (or it fail-closes by disconnecting
+                // this session). A REMOVE for a rule we never held —
+                // e.g. one that failed activation, or was retired while
+                // we were offline — is already converged on our side, so
+                // echo an idempotent Removed instead of staying silent.
+                // A tombstone slot carries the REMOVE's request_id
+                // through the existing relay path.
                 warn!(
                     event = "control.rule_remove_unknown",
                     request_id = %request_id,
                     rule_id = %rule_id,
                 );
+                rules.insert(
+                    rule_id,
+                    RuleSlot {
+                        cancel: CancellationToken::new(),
+                        push_request_id: String::new(),
+                        remove_request_id: Some(request_id),
+                        stats: RuleStats::for_range(PortRange::single(1)),
+                        is_range: false,
+                        multi_target_obs: None,
+                        targets_view: Vec::new(),
+                        rate_limit_stats: None,
+                        rate_limit_limiter: None,
+                    },
+                );
+                let _ = status_tx.try_send(RuleStatusEvent::Removed { rule_id });
             }
         }
         RuleAction::Unspecified => warn!(

@@ -74,9 +74,11 @@ user deletion, or manual delete; consumed by `RuleDeployment` after commit.
 
 Runtime effects per entry (post-commit, per-Client ordered): reject late
 status (attempt cleared with the row), remove overlap entry, drop aggregate +
-per-port stats, clear traffic-aggregator baseline, send owner-cap update +
-REMOVE command; on failed confirmed delivery to an online client → disconnect
-exactly that session. Idempotent: an entry whose rule is already gone reports
+per-port stats, clear traffic-aggregator baseline, evict the owner-cap
+runtime cache (server-side only — no `OwnerRateLimitUpdate{REMOVE}` goes to
+the client this slice, preserving the pre-016 gc wire behavior per FR-015's
+six-delta bound), send the REMOVE command; on failed confirmed delivery to
+an online client → disconnect exactly that session. Idempotent: an entry whose rule is already gone reports
 already-retired. Owner-cap persistent state (`rate_limit_owner`) is deleted
 inside the same transaction as the rules (ADR 0004 / FR-003).
 

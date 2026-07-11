@@ -130,6 +130,32 @@ impl SqliteRuleStore {
         })
     }
 
+    /// 016 FR-003: single-transaction retirement commit — delete the rule
+    /// rows and any last-rule `rate_limit_owner` rows atomically. Used by
+    /// the manual-delete path and the cascade recompute passes (the
+    /// grant/user cascades fold the same statements into their own
+    /// identity transaction in `operator_store`).
+    pub fn delete_rules_and_owner_caps(
+        &self,
+        rule_ids: &[RuleId],
+        cap_sweeps: &[(ClientId, String)],
+    ) -> Result<(), StoreError> {
+        self.store.with_write_tx(|tx| {
+            for rule_id in rule_ids {
+                tx.execute("DELETE FROM rules WHERE id = ?", params![rule_id.0])
+                    .map_err(map_rusqlite)?;
+            }
+            for (client_id, owner_id) in cap_sweeps {
+                tx.execute(
+                    "DELETE FROM rate_limit_owner WHERE client_id = ? AND owner_id = ?",
+                    params![client_id.to_string(), owner_id],
+                )
+                .map_err(map_rusqlite)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn delete_rules_owned_by(&self, owner: &UserId) -> Result<(), StoreError> {
         self.store.with_write_tx(|tx| {
             tx.execute(

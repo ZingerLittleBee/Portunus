@@ -980,6 +980,19 @@ impl SqliteOperatorStore {
     }
 
     pub fn revoke_grant(&self, grant_id: &GrantId) -> Result<Grant, IdentityStoreError> {
+        self.revoke_grant_cascading(grant_id, &[], &[])
+    }
+
+    /// 016 FR-005: revoke a grant and delete every rule it de-authorizes
+    /// (plus last-rule owner-cap rows) in ONE write transaction, so no
+    /// crash or interleaving can observe the grant gone while the rules
+    /// survive. `cap_sweeps` pairs are `(client_id, owner_id)`.
+    pub fn revoke_grant_cascading(
+        &self,
+        grant_id: &GrantId,
+        rule_ids: &[u64],
+        cap_sweeps: &[(String, String)],
+    ) -> Result<Grant, IdentityStoreError> {
         let gid_for_err = *grant_id;
         self.store
             .with_write_tx(|tx| {
@@ -1002,11 +1015,71 @@ impl SqliteOperatorStore {
                     params![grant_id.to_string()],
                 )
                 .map_err(map_rusqlite)?;
+                for rule_id in rule_ids {
+                    tx.execute("DELETE FROM rules WHERE id = ?", params![rule_id])
+                        .map_err(map_rusqlite)?;
+                }
+                for (client_id, owner_id) in cap_sweeps {
+                    tx.execute(
+                        "DELETE FROM rate_limit_owner WHERE client_id = ? AND owner_id = ?",
+                        params![client_id, owner_id],
+                    )
+                    .map_err(map_rusqlite)?;
+                }
                 Ok(grant)
             })
             .map_err(|e| match e {
                 StoreError::Conflict { detail } if detail == "grant_not_found" => {
                     IdentityStoreError::GrantNotFound(gid_for_err)
+                }
+                other => IdentityStoreError::WriteFailed(other.to_string()),
+            })
+    }
+
+    /// 016 FR-003/FR-005: remove a user and, in the SAME transaction,
+    /// delete every rule they own and their whole `rate_limit_owner` row
+    /// set (rules and orphan caps alike). FK CASCADE still handles
+    /// credentials and grants via the parent-row delete.
+    pub fn remove_user_cascading(
+        &self,
+        user_id: &UserId,
+    ) -> Result<UserRemoveSummary, IdentityStoreError> {
+        let uid_for_err = user_id.clone();
+        self.store
+            .with_write_tx(|tx| {
+                if !user_exists(tx, user_id)? {
+                    return Err(StoreError::Conflict {
+                        detail: "user_not_found".into(),
+                    });
+                }
+
+                let cred_ids = collect_credential_ids(tx, user_id)?;
+                let grant_ids = collect_grant_ids(tx, user_id)?;
+
+                tx.execute(
+                    "DELETE FROM users WHERE user_id = ?",
+                    params![user_id.as_str()],
+                )
+                .map_err(map_rusqlite)?;
+                tx.execute(
+                    "DELETE FROM rules WHERE owner_user_id = ?",
+                    params![user_id.as_str()],
+                )
+                .map_err(map_rusqlite)?;
+                tx.execute(
+                    "DELETE FROM rate_limit_owner WHERE owner_id = ?",
+                    params![user_id.as_str()],
+                )
+                .map_err(map_rusqlite)?;
+
+                Ok(UserRemoveSummary {
+                    removed_credential_ids: cred_ids,
+                    revoked_grant_ids: grant_ids,
+                })
+            })
+            .map_err(|e| match e {
+                StoreError::Conflict { detail } if detail == "user_not_found" => {
+                    IdentityStoreError::UserNotFound(uid_for_err)
                 }
                 other => IdentityStoreError::WriteFailed(other.to_string()),
             })

@@ -214,6 +214,19 @@ pub async fn post_json_as(
     finish(resp).await
 }
 
+pub async fn put_json(
+    addr: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> (reqwest::StatusCode, serde_json::Value) {
+    let resp = bearer(http().put(format!("http://{addr}{path}")), SUPER_TOKEN)
+        .json(body)
+        .send()
+        .await
+        .expect("PUT");
+    finish(resp).await
+}
+
 pub async fn delete(addr: &str, path: &str) -> (reqwest::StatusCode, serde_json::Value) {
     let resp = bearer(http().delete(format!("http://{addr}{path}")), SUPER_TOKEN)
         .send()

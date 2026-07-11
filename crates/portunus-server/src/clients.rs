@@ -65,6 +65,16 @@ impl ConnectedClient {
     }
 }
 
+/// Session-scoped handles for the retirement executor: the outbound
+/// channel and waiter map of one specific live session, plus its id so a
+/// failed/unconfirmed delivery can disconnect exactly that session.
+#[derive(Debug, Clone)]
+pub struct SessionHandle {
+    pub outbound: OutboundSender,
+    pub status_waiters: StatusWaiters,
+    pub session_id: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectedClients {
     inner: Arc<RwLock<HashMap<ClientId, ConnectedClient>>>,
@@ -195,6 +205,34 @@ impl ConnectedClients {
         guard
             .get(client_id)
             .map(|c| (c.outbound.clone(), c.status_waiters.clone()))
+    }
+
+    /// Snapshot the outbound/waiter handles PLUS the delivering session id
+    /// for a connected client. The retirement executor uses the session id
+    /// to fail closed on exactly the session a REMOVE was sent to
+    /// (016 FR-004) — never a fresh reconnect that raced in after the send.
+    pub async fn session_handle(&self, client_id: &ClientId) -> Option<SessionHandle> {
+        let guard = self.inner.read().await;
+        guard.get(client_id).map(|c| SessionHandle {
+            outbound: c.outbound.clone(),
+            status_waiters: c.status_waiters.clone(),
+            session_id: c.session_id,
+        })
+    }
+
+    /// Fire the cancel token of the client's session iff it is still the
+    /// exact session identified by `session_id`. A stale id (client
+    /// already reconnected) is a no-op — the new session never saw the
+    /// unconfirmed frame and gets a correct replay instead.
+    pub async fn disconnect_session(&self, client_id: &ClientId, session_id: u64) -> bool {
+        let guard = self.inner.read().await;
+        if let Some(c) = guard.get(client_id)
+            && c.session_id == session_id
+        {
+            c.cancel_token.cancel();
+            return true;
+        }
+        false
     }
 
     /// Remove the client iff `session_id` matches the value seen at

@@ -1,8 +1,11 @@
-//! 016 US4 (T009) — process-level characterization pin: a grant-revoke
-//! cascade deletes the rule row but leaves the REAL client forwarding
-//! (`DELTA(1)`), while a manual delete converges the client and the
-//! listener actually closes. Flips in US1 (T017 turns the leak arm into
-//! the ≤5 s convergence assertion of SC-001).
+//! 016 US4/US1 (T009 → T017) — process-level retirement convergence.
+//!
+//! DELTA(1) FLIPPED: a grant-revoke cascade now converges the REAL client
+//! — the revoked-range listener closes within 5 s (SC-001) — exactly like
+//! a manual delete. A second scenario covers the offline path: rules
+//! retired while the client is disconnected are gone from server-restart
+//! hydration and are never replayed on the client's later reconnect
+//! (US1 AS3).
 
 mod common;
 
@@ -121,7 +124,7 @@ fn forwards(port: u16) -> bool {
 }
 
 #[test]
-fn cascade_leaves_client_forwarding_but_manual_delete_converges() {
+fn cascade_and_manual_delete_both_converge_within_5s() {
     let server = common::spawn_server(&[]);
     let (_grpc, http_addr) = server
         .wait_listening(Duration::from_secs(20))
@@ -198,13 +201,14 @@ fn cascade_leaves_client_forwarding_but_manual_delete_converges() {
     assert!(st.is_success(), "revoke: {st} {body}");
     assert_eq!(body["removed_rule_ids"], json!([rule_id]), "{body}");
 
-    // …but DELTA(1): the real client KEEPS FORWARDING on the revoked
-    // range today (no removal command was sent). Post-016/T017 this pin
-    // flips to: forwarding stops within 5 s.
-    thread::sleep(Duration::from_secs(2));
+    // …and DELTA(1) flipped: the cascade converges the real client — the
+    // revoked-range listener closes within the SC-001 5-second budget.
     assert!(
-        forwards(45121),
-        "DELTA(1): revoked-range listener still forwards today (flips to converged ≤5 s)"
+        common::wait_for(Duration::from_secs(5), || {
+            (!forwards(45121)).then_some(())
+        })
+        .is_some(),
+        "revoked-range listener must stop forwarding within 5 s (SC-001)"
     );
 
     // Contrast: a manually deleted superadmin rule converges the client
@@ -236,5 +240,151 @@ fn cascade_leaves_client_forwarding_but_manual_delete_converges() {
         })
         .is_some(),
         "manual delete converges the client (listener closes)"
+    );
+}
+
+/// US1 AS3 + the restart-hydration case: rules retired while the client
+/// is OFFLINE take no transport action, do not survive server-restart
+/// hydration, and are never replayed when the client reconnects later —
+/// while a still-authorized rule replays normally. The control port is
+/// pinned so the client's credential bundle stays valid across the
+/// server restart.
+#[test]
+fn offline_retirement_survives_restart_and_reconnect_replays_no_stale_rules() {
+    let data_dir = common::fresh_tempdir("hydration server data");
+    std::fs::write(
+        data_dir.path().join("server.toml"),
+        format!(
+            "control_listen = \"127.0.0.1:46113\"\n\
+             operator_http_listen = \"127.0.0.1:0\"\n\
+             metrics_listen = \"127.0.0.1:0\"\n\
+             operator_token = \"{SUPER}\"\n",
+        ),
+    )
+    .expect("write server.toml");
+    let mut server = common::spawn_server_in_dir(data_dir);
+    let (_grpc, http_addr) = server
+        .wait_listening(Duration::from_secs(20))
+        .expect("server listening");
+
+    let bundle = common::provision_client_http(&http_addr, "edge-hydra");
+    let client = common::spawn_client(&bundle, &[]);
+    common::wait_for(Duration::from_secs(20), || {
+        let clients = common::list_clients_http(&http_addr);
+        clients
+            .as_array()?
+            .iter()
+            .find(|c| c["client_name"].as_str() == Some("edge-hydra"))
+            .filter(|c| c["connected"].as_bool() == Some(true))
+            .map(|_| ())
+    })
+    .expect("client connected");
+    let echo_port = spawn_echo_target();
+
+    // bob's rule (to be retired offline) + a superadmin rule (survivor).
+    let (st, _) = post(
+        &http_addr,
+        "/v1/users",
+        SUPER,
+        json!({"user_id": "bob", "display_name": "Bob", "initial_password": PW}),
+    );
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, body) = post(
+        &http_addr,
+        "/v1/grants",
+        SUPER,
+        json!({
+            "user_id": "bob",
+            "client": "edge-hydra",
+            "listen_port_start": 45140,
+            "listen_port_end": 45150,
+            "protocols": ["tcp"],
+        }),
+    );
+    assert_eq!(st, StatusCode::CREATED, "grant: {body}");
+    let cookie = login_cookie(&http_addr, "bob");
+    let (st, body) = push_rule_cookie(&http_addr, &cookie, "edge-hydra", 45141, echo_port);
+    assert!(st.is_success(), "bob push: {st} {body}");
+    let bob_rule = body["rule_id"].as_u64().expect("bob rule id");
+    let (st, body) = post(
+        &http_addr,
+        "/v1/rules",
+        SUPER,
+        json!({
+            "client": "edge-hydra",
+            "listen_port": 45142,
+            "target_host": "127.0.0.1",
+            "target_port": echo_port,
+            "protocol": "tcp",
+            "ack_timeout_secs": 10,
+        }),
+    );
+    assert!(st.is_success(), "super push: {st} {body}");
+    assert!(
+        common::wait_for(Duration::from_secs(10), || {
+            (forwards(45141) && forwards(45142)).then_some(())
+        })
+        .is_some(),
+        "both rules forward before the client goes offline"
+    );
+
+    // Take the client offline, then retire bob's rule via grant revoke.
+    drop(client);
+    common::wait_for(Duration::from_secs(20), || {
+        let clients = common::list_clients_http(&http_addr);
+        clients
+            .as_array()?
+            .iter()
+            .find(|c| c["client_name"].as_str() == Some("edge-hydra"))
+            .filter(|c| c["connected"].as_bool() == Some(false))
+            .map(|_| ())
+    })
+    .expect("server observed the disconnect");
+    let resp = http()
+        .get(format!("http://{http_addr}/v1/grants"))
+        .header("Authorization", format!("Bearer {SUPER}"))
+        .send()
+        .expect("GET grants");
+    let grants: Value = resp.json().unwrap_or(Value::Null);
+    let gid = grants
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|g| g["user_id"].as_str() == Some("bob"))
+        .and_then(|g| g["grant_id"].as_str())
+        .expect("bob grant")
+        .to_string();
+    let (st, body) = delete(&http_addr, &format!("/v1/grants/{gid}"));
+    assert!(st.is_success(), "offline revoke: {st} {body}");
+    assert_eq!(body["removed_rule_ids"], json!([bob_rule]), "{body}");
+
+    // Restart the server: hydration must not resurrect the retired rule.
+    server.restart();
+    let (_grpc, http_addr) = server
+        .wait_listening(Duration::from_secs(20))
+        .expect("server relistening");
+    let rules = common::list_rules_http(&http_addr, None);
+    assert!(
+        rules
+            .as_array()
+            .expect("rules array")
+            .iter()
+            .all(|r| r["id"].as_u64() != Some(bob_rule)),
+        "retired rule must not survive hydration: {rules}"
+    );
+
+    // Reconnect the client: the surviving rule replays, the retired one
+    // never comes back.
+    let _client2 = common::spawn_client(&bundle, &[]);
+    assert!(
+        common::wait_for(Duration::from_secs(30), || forwards(45142).then_some(())).is_some(),
+        "surviving rule replays on reconnect"
+    );
+    // Give any (incorrect) stale replay a moment to surface, then assert
+    // the revoked range stays closed.
+    thread::sleep(Duration::from_secs(1));
+    assert!(
+        !forwards(45141),
+        "US1 AS3: rule retired while offline must not be replayed on reconnect"
     );
 }

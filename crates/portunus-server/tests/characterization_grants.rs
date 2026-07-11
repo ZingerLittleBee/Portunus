@@ -2,9 +2,9 @@
 //! outcomes: which rules survive a cascade, range reuse after a cascade,
 //! and the concurrent push/revoke race envelope.
 //!
-//! FR-006 requires these OUTCOMES to be preserved by the 016 slice; only
-//! DELTA(1)/(6) side-effects (pinned in characterization_retirement.rs)
-//! may change.
+//! FR-006 requires these OUTCOMES to be preserved by the 016 slice; the
+//! DELTA(1)/(6) side-effects are asserted in characterization_retirement.rs,
+//! and the concurrent-push leak arm is closed by US1 (see the race test).
 
 mod common;
 
@@ -138,23 +138,39 @@ async fn cascade_frees_range_for_reuse() {
     common::create_user(&addr, "bob", PW).await;
     let gid = common::create_grant(&addr, "bob", "grants-reuse", 43200, 43210).await;
     let cookie = common::login_cookie(&addr, "bob", PW).await;
-    let (status, body, _rule) = push_as(&addr, &cookie, &mut session, "grants-reuse", 43205).await;
+    let (status, body, rule) = push_as(&addr, &cookie, &mut session, "grants-reuse", 43205).await;
     assert!(status.is_success(), "bob push failed: {status} {body}");
+    let rule = rule.expect("rule id");
 
     let (status, _body) = common::delete_grant(&addr, &gid).await;
     assert!(status.is_success());
+
+    // The cascade now converges the client (016 delta 1): consume the
+    // REMOVE and confirm it like the real client would.
+    let update = session
+        .next_rule_update(Duration::from_secs(5))
+        .await
+        .expect("cascade REMOVE");
+    assert_eq!(update.rule.as_ref().map(|r| r.rule_id), Some(rule));
+    session
+        .send_status(
+            &update.request_id,
+            rule,
+            portunus_proto::v1::ActivationOutcome::Removed,
+            "",
+        )
+        .await;
 
     // Same port immediately reusable by superadmin.
     let reused = common::activate_rule(&addr, &mut session, "grants-reuse", 43205, 9301).await;
     assert!(reused > 0);
 }
 
-/// Race envelope: pushes fired concurrently with the revoke land in one of
-/// the KNOWN arms. Today a push that passed authorization before the
-/// revoke can persist an uncovered rule (the leak the 016 slice closes);
-/// the pin accepts both arms so it never flakes, and documents the leak
-/// arm explicitly. Post-016 the per-User/per-Client ordering removes the
-/// leak arm: after both operations settle, no rule owned by bob survives.
+/// Race envelope, leak arm CLOSED (016 US1): pushes fired concurrently
+/// with the revoke may be rejected or accepted, but once both operations
+/// settle no rule owned by bob survives — the push path re-validates
+/// authorization after persisting, and the cascade re-computes its delete
+/// set after commit, so neither interleaving can leave an uncovered rule.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_push_and_revoke_stay_within_known_arms() {
     let server = common::spawn_server("");
@@ -205,29 +221,24 @@ async fn concurrent_push_and_revoke_stay_within_known_arms() {
     let (revoke_status, _revoke_body) = revoke.await.expect("revoke settled");
     assert!(revoke_status.is_success(), "revoke must succeed");
 
-    // Known arms: push rejected (403 no-grant / conflict), or accepted.
-    // If accepted, today the rule MAY survive uncovered (the leak) or be
-    // cascaded away depending on interleaving — both recorded here.
-    let bob_rules: Vec<u64> = common::list_rules(&addr)
-        .await
-        .as_array()
-        .expect("array")
-        .iter()
-        .filter(|r| r["owner_user_id"].as_str() == Some("bob"))
-        .filter_map(|r| r["id"].as_u64())
-        .collect();
-    if push_status.is_success() {
-        assert!(
-            bob_rules.len() <= 1,
-            "at most the raced rule may remain, got {bob_rules:?}"
-        );
-        // bob_rules.len() == 1 is the documented pre-016 LEAK arm
-        // (authorized-before-revoke rule persists uncovered). Post-016
-        // ordering must make this arm impossible.
-    } else {
-        assert!(
-            bob_rules.is_empty(),
-            "rejected push must leave nothing, got {bob_rules:?}; push body {push_body}"
-        );
-    }
+    // Whichever arm the race took — push rejected, or accepted and then
+    // cascaded away — no bob-owned rule may survive once both settle.
+    // A short poll absorbs the cascade's asynchronous convergence tail.
+    let settled = common::wait_for_async(Duration::from_secs(5), || async {
+        let bob_rules: Vec<u64> = common::list_rules(&addr)
+            .await
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter(|r| r["owner_user_id"].as_str() == Some("bob"))
+            .filter_map(|r| r["id"].as_u64())
+            .collect();
+        bob_rules.is_empty().then_some(())
+    })
+    .await;
+    assert!(
+        settled.is_some(),
+        "leak arm must be closed: no bob-owned rule may survive the revoke; \
+         push was {push_status} {push_body}"
+    );
 }

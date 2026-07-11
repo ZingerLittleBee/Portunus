@@ -132,6 +132,28 @@ impl ServerHandle {
             Some((grpc, http, metrics))
         })
     }
+
+    /// Kill the running server process and start a fresh one on the SAME
+    /// data dir (016 T017 hydration scenarios). Replaces `child` and the
+    /// stderr buffer in place, so a subsequent [`Self::wait_listening`]
+    /// reads the NEW process's `server.listening` event. Callers that need
+    /// a stable client-facing endpoint across the restart must pin
+    /// `control_listen` in server.toml instead of `:0`.
+    pub fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let mut cmd = cmd_for("portunus-server");
+        cmd.arg("--data-dir")
+            .arg(self.data_dir.path())
+            .arg("serve")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("RUST_LOG", rust_log_env());
+        let mut child = cmd.spawn().expect("respawn portunus-server");
+        let stderr = child.stderr.take().expect("server stderr piped");
+        self.stderr_lines = capture_stderr(stderr);
+        self.child = child;
+    }
 }
 
 impl Drop for ServerHandle {
@@ -217,6 +239,28 @@ pub fn spawn_server_with_toml(extra_toml: Option<&str>, extra_args: &[&str]) -> 
         .arg(data_dir.path())
         .arg("serve")
         .args(extra_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("RUST_LOG", rust_log_env());
+    let mut child = cmd.spawn().expect("spawn portunus-server");
+    let stderr = child.stderr.take().expect("server stderr piped");
+    let stderr_lines = capture_stderr(stderr);
+    ServerHandle {
+        child,
+        data_dir,
+        stderr_lines,
+    }
+}
+
+/// Spawn a server against a pre-populated data dir (the dir must already
+/// carry a server.toml). Used by tests that need full control of the
+/// listener config — e.g. a pinned `control_listen` port that survives a
+/// [`ServerHandle::restart`].
+pub fn spawn_server_in_dir(data_dir: TempDir) -> ServerHandle {
+    let mut cmd = cmd_for("portunus-server");
+    cmd.arg("--data-dir")
+        .arg(data_dir.path())
+        .arg("serve")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("RUST_LOG", rust_log_env());

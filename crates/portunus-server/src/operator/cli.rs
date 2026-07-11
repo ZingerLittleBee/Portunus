@@ -1054,6 +1054,17 @@ pub async fn push_rule(
         .rule_store
         .upsert_rule(&rule)
         .map_err(|e| OperatorError::ActivationFailed(format!("persist_rule: {e}")))?;
+    // 016 US1: a grant revoked between the pre-flight check and the
+    // durable persist computed its cascade delete-set without this rule.
+    // Re-validate against fresh grants and self-retire on failure —
+    // together with the cascade's post-commit recompute this closes the
+    // authorization-leak arm (characterization_grants.rs race pin).
+    let fresh_grants = state.operator_auth.grants_for(&identity.user_id);
+    if let Err(denied) = crate::operator::rbac::enforce_push(identity, &push_req, &fresh_grants) {
+        let _ = state.rules.remove(rule.id).await;
+        let _ = state.rule_store.delete_rule(rule.id);
+        return Err(OperatorError::Rbac(denied));
+    }
     let request_id = RequestId::new().to_string();
     let (tx, rx) = oneshot::channel();
     {
@@ -1308,6 +1319,28 @@ pub async fn push_rule_multi_target(
         .rule_store
         .upsert_rule(&rule)
         .map_err(|e| OperatorError::ActivationFailed(format!("persist_rule: {e}")))?;
+    // 016 US1: post-persist authorization re-check — mirrors push_rule.
+    // The HTTP handler ran RBAC pre-flight; a grant revoked in between
+    // would miss this rule in its cascade compute, so re-validate against
+    // fresh grants and self-retire on failure.
+    {
+        let push_req = crate::operator::rbac::PushRequest {
+            client: &client_name,
+            listen_port_start: listen.start(),
+            listen_port_end: listen.end(),
+            protocol: match proto {
+                Protocol::Tcp => crate::operator::rbac::PushProtocol::Tcp,
+                Protocol::Udp => crate::operator::rbac::PushProtocol::Udp,
+            },
+        };
+        let fresh_grants = state.operator_auth.grants_for(&identity.user_id);
+        if let Err(denied) = crate::operator::rbac::enforce_push(identity, &push_req, &fresh_grants)
+        {
+            let _ = state.rules.remove(rule.id).await;
+            let _ = state.rule_store.delete_rule(rule.id);
+            return Err(OperatorError::Rbac(denied));
+        }
+    }
     let request_id = RequestId::new().to_string();
     let (tx, rx) = oneshot::channel();
     {
@@ -1474,99 +1507,32 @@ pub async fn push_rule_multi_target(
     }
 }
 
-/// `remove-rule <rule_id>`. Removes the rule from the store and, if the client
-/// is connected, fires a `RuleUpdate{REMOVE}`. The Removed echo is informational
-/// (logged in the gRPC service) — operator-api.md says success is "rule gone
-/// from the store", not "client confirmed teardown".
+/// `remove-rule <rule_id>`. 016 US1: manual delete is one of the three
+/// callers of the shared fail-closed retirement operation
+/// (`deployment::retire`) — durable delete + last-rule owner-cap row in
+/// one transaction, then in-memory/stats/aggregator cleanup and client
+/// convergence (confirmed REMOVE or exact-session disconnect). The
+/// 404/exit-8 contract for an absent rule is unchanged (FR-015/FR-016:
+/// already-retired maps onto `RuleNotFound`).
 pub async fn remove_rule(state: &AppState, rule_id: RuleId) -> Result<Rule, OperatorError> {
     let removed = state.rules.remove(rule_id).await?;
-    let _ = state.rule_store.delete_rule(rule_id);
-    let owner = removed.owner_user_id.to_string();
+    let sweeps =
+        crate::deployment::retire::plan_cap_sweeps(state, std::slice::from_ref(&removed)).await;
     state
-        .stats_cache
-        .drop_rule(
-            rule_id,
-            &removed.client_name,
-            owner.as_str(),
-            &state.metrics,
-        )
-        .await;
-    // T046 (002-port-range-forward): a removed rule's per-port detail
-    // is no longer meaningful — clear it so a subsequent `rule-stats
-    // <id> --per-port` returns 404 (RuleNotFound) instead of stale data.
-    state.per_port_stats.drop_rule(rule_id).await;
-    let request_id = RequestId::new().to_string();
-    if let Some((outbound, _waiters)) = state.clients.handles_by_name(&removed.client_name).await {
-        let update = ServerMessage {
-            payload: Some(server_message::Payload::RuleUpdate(RuleUpdate {
-                request_id: request_id.clone(),
-                action: RuleAction::Remove as i32,
-                rule: Some(ProtoRule {
-                    rule_id: rule_id.0,
-                    listen_port: u32::from(removed.listen_port),
-                    target_host: removed.target_host.clone(),
-                    target_port: u32::from(removed.target_port),
-                    protocol: ProtoProto::Tcp as i32,
-                    listen_port_end: removed.listen_port_end.map_or(0, u32::from),
-                    target_port_end: removed.target_port_end.map_or(0, u32::from),
-                    prefer_ipv6: removed.prefer_ipv6,
-                    // 007-multi-target-failover (Phase 2 stub): REMOVE
-                    // pushes only need rule_id, but we keep the message
-                    // shape canonical. Empty/zero on the wire.
-                    targets: Vec::new(),
-                    health_check_interval_secs: 0,
-                    // 009-tls-sni-routing T015: REMOVE only reads rule_id
-                    // on the receiving side; SNI is irrelevant here.
-                    sni_pattern: None,
-                    // 011-rate-limiting-qos: REMOVE-only path; caps
-                    // and owner_id are irrelevant — the receiver
-                    // only reads rule_id.
-                    rate_limit: None,
-                    owner_id: None,
-                }),
-            })),
-        };
-        if outbound.send(Ok(update)).await.is_err() {
-            warn!(
-                event = "audit.rule_remove",
-                outcome = "client_unreachable",
-                request_id = %request_id,
-                rule_id = %rule_id,
-                client_name = %removed.client_name,
-            );
-        }
-    }
+        .rule_store
+        .delete_rules_and_owner_caps(&[rule_id], &sweeps)?;
+    let batch = crate::deployment::retire::batch(
+        crate::deployment::RetireCause::Manual,
+        vec![removed.clone()],
+        &sweeps,
+    );
+    crate::deployment::retire::execute(state, batch).await;
     info!(
         event = "audit.rule_remove",
         outcome = "success",
-        request_id = %request_id,
         rule_id = %rule_id,
         client_name = %removed.client_name,
     );
-    // 011-rate-limiting-qos T027: owner-cap GC sweep. If this was the
-    // owner's last rule on `client_name`, drop their cap envelope so
-    // a subsequent reconnect of the client doesn't re-receive an
-    // OwnerRateLimitUpdate for an owner with zero rules.
-    let rules_remaining = state
-        .rules
-        .list_owned_by(&removed.owner_user_id)
-        .await
-        .into_iter()
-        .filter(|r| r.client_id == removed.client_id)
-        .count();
-    if let Err(e) = state
-        .owner_caps
-        .gc_after_rule_removed(&removed.client_id, owner.as_str(), rules_remaining)
-        .await
-    {
-        warn!(
-            event = "owner_cap.gc_sweep_failed",
-            rule_id = %rule_id,
-            client_name = %removed.client_name,
-            owner_user_id = %owner,
-            error = %e,
-        );
-    }
     Ok(removed)
 }
 

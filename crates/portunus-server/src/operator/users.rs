@@ -205,6 +205,28 @@ pub async fn get_user(
     Ok(Json(UserView::from_user(&user, grant_count)))
 }
 
+/// Every rule owned by `owner`, from the in-memory index UNION the
+/// persisted rows — same dual view as the grant cascade, so a rule whose
+/// SQLite upsert raced the collection cannot be missed by the recompute
+/// pass (016 US1).
+async fn owned_rules(state: &AppState, owner: &portunus_auth::UserId) -> Vec<crate::rules::Rule> {
+    let mut by_id: std::collections::HashMap<portunus_core::RuleId, crate::rules::Rule> = state
+        .rules
+        .list_owned_by(owner)
+        .await
+        .into_iter()
+        .map(|r| (r.id, r))
+        .collect();
+    if let Ok(persisted) = state.rule_store.list_rules() {
+        for rule in persisted {
+            if &rule.owner_user_id == owner {
+                by_id.entry(rule.id).or_insert(rule);
+            }
+        }
+    }
+    by_id.into_values().collect()
+}
+
 #[derive(Debug, Serialize)]
 pub struct DeleteUserResponse {
     pub user_id: String,
@@ -234,11 +256,84 @@ pub async fn delete_user(
         return Err(api_rbac(RbacError::LastSuperadmin));
     }
 
-    // R-006 cascade ordering: flush identity FIRST, then drop owned rules.
-    let summary = state.operator_store.remove_user(&id).map_err(api_store)?;
+    // 016 US1 (FR-003/FR-005): collect the owned rules, then commit the
+    // user deletion + their rule rows + their whole owner-cap row set in
+    // ONE transaction, then run the shared retirement effects (client
+    // REMOVE convergence included). Identity still flushes first — the
+    // transaction is the flush.
+    let doomed = owned_rules(&state, &id).await;
+    let summary = state
+        .operator_store
+        .remove_user_cascading(&id)
+        .map_err(api_store)?;
+    let mut removed_rule_ids: Vec<u64> = doomed.iter().map(|r| r.id.0).collect();
+    let entries = doomed
+        .into_iter()
+        .map(|rule| crate::deployment::RetirementEntry {
+            rule,
+            // The tx dropped the owner's whole cap row set; flagging every
+            // entry lets the executor evict the runtime cache and push the
+            // client-side cap removal per (client, owner) pair. Orphan
+            // caps on rule-less clients are swept below after execute.
+            owner_cap_swept: true,
+        })
+        .collect();
+    crate::deployment::retire::execute(
+        &state,
+        crate::deployment::CommittedRetirementBatch {
+            cause: crate::deployment::RetireCause::UserDeleted {
+                user_id: id.to_string(),
+            },
+            entries,
+        },
+    )
+    .await;
+    // Orphan caps: the owner may hold envelopes on clients where they had
+    // zero rules; those rows died in the transaction too, so drop any
+    // remaining cache entries.
+    state
+        .owner_caps
+        .evict_owner_cache_everywhere(id.as_str())
+        .await;
 
-    let removed_rule_ids = state.rules.remove_owned_by(&id).await;
-    let _ = state.rule_store.delete_rules_owned_by(&id);
+    // Post-commit recompute: retire any rule a racing push persisted
+    // after the collection above (its own re-check also covers this; the
+    // pass here is the belt to that suspender).
+    for _ in 0..4 {
+        let stragglers = owned_rules(&state, &id).await;
+        if stragglers.is_empty() {
+            break;
+        }
+        let ids: Vec<portunus_core::RuleId> = stragglers.iter().map(|r| r.id).collect();
+        state
+            .rule_store
+            .delete_rules_and_owner_caps(&ids, &[])
+            .map_err(|e| {
+                ApiError::new(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    format!("user cascade recompute: {e}"),
+                )
+            })?;
+        removed_rule_ids.extend(stragglers.iter().map(|r| r.id.0));
+        let entries = stragglers
+            .into_iter()
+            .map(|rule| crate::deployment::RetirementEntry {
+                rule,
+                owner_cap_swept: true,
+            })
+            .collect();
+        crate::deployment::retire::execute(
+            &state,
+            crate::deployment::CommittedRetirementBatch {
+                cause: crate::deployment::RetireCause::UserDeleted {
+                    user_id: id.to_string(),
+                },
+                entries,
+            },
+        )
+        .await;
+    }
 
     info!(
         event = "operator.user_removed",
