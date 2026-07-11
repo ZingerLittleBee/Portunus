@@ -35,5 +35,9 @@
   and terminology are fixed by the accepted ADR set (0003/0004/0008), the refactor
   roadmap, and the code-verified design review of 2026-07-11.
 - Domain terms (Rule, Grant, Client, `/v1` operator surface) follow CONTEXT.md; the
-  four permitted behavior deltas are enumerated in FR-015 and pinned by SC-005/SC-006.
+  six permitted behavior deltas are enumerated in FR-015 and pinned by SC-005/SC-006.
+- Second design review (2026-07-11) folded in: interim enrollment on the new schema
+  (FR-017), atomic owner-cap deletion (FR-003, aligned with ADR 0004), cascade scope
+  correction (FR-006), complete delta list (FR-015), harness requirements (FR-001),
+  and SC-006 count/measurability fixes.
 - Ready for `/speckit-plan` (or `/speckit-clarify` if further narrowing is desired).

@@ -4,7 +4,7 @@ The accepted ADR numbers record decisions, not implementation order. The work is
 
 ## 1. Characterize current behavior
 
-Add migration, authorization-race, Rule-retirement, UDP parity, traffic-policy parity, enrollment-recovery, and production-path performance tests before moving ownership. These tests use real SQLite and loopback sockets rather than repository or network mocks.
+Add migration, authorization-race, Rule-retirement, UDP parity, traffic-policy parity, enrollment-recovery, and production-path performance tests before moving ownership of the respective subsystem. Each characterization area lands with the slice that moves that ownership: authorization, retirement, and enrollment recovery in the foundations slice; UDP parity and traffic-policy parity with the data-plane slice. These tests use real SQLite and loopback sockets rather than repository or network mocks.
 
 ## 2. Install schema and lifecycle foundations
 

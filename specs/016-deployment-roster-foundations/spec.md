@@ -71,7 +71,7 @@ A maintainer changing ownership of authorization or deployment logic can rely on
 **Acceptance Scenarios**:
 
 1. **Given** the pre-change codebase, **When** the characterization suite runs, **Then** it passes using real persistence and loopback network connections (no repository or network mocks).
-2. **Given** an intended behavior delta shipped by this slice (cascade convergence, stale-status rejection, Pending replay, send-failure retention), **When** the delta lands, **Then** the corresponding characterization test is updated in the same change with the delta called out.
+2. **Given** an intended behavior delta shipped by this slice (cascade convergence, stale-status rejection, Pending replay, send-failure retention, late-statistics rejection, manual-delete cleanup parity), **When** the delta lands, **Then** the corresponding characterization test is updated in the same change with the delta called out.
 
 ---
 
@@ -89,12 +89,12 @@ A maintainer changing ownership of authorization or deployment logic can rely on
 
 ### Functional Requirements
 
-- **FR-001**: The system MUST provide a characterization test suite that pins current observable behavior for: grant-authorization/rule-push races, Rule retirement via manual deletion, Grant-revoke cascade, and User-delete cascade, deployment status/acknowledgement correlation, and enrollment redemption and rotation recovery — exercised through real persistence and loopback network connections.
+- **FR-001**: The system MUST provide a characterization test suite that pins current observable behavior for: grant-authorization/rule-push races, Rule retirement via manual deletion, Grant-revoke cascade, and User-delete cascade, deployment status/acknowledgement correlation, and enrollment redemption and rotation recovery — exercised through real persistence and loopback network connections. Scenarios requiring crafted control-stream timing (status races, delayed or reordered acknowledgements) MUST be driven by a purpose-built test control client speaking the real edge protocol over loopback, not by function-level mocks.
 - **FR-002**: All Rule retirement causes (manual deletion, Grant replacement/revocation, User deletion) MUST execute one shared, fail-closed retirement operation carrying a typed cause.
-- **FR-003**: Retirement MUST durably delete desired Rule state first, then clear the in-memory overlap entry, aggregate and per-port statistics, traffic-aggregator baseline, and any last-Rule owner-cap state; traffic quotas and traffic history MUST be preserved as billing artifacts.
+- **FR-003**: Retirement MUST atomically delete desired Rule state and any last-Rule owner-cap state in one transaction, then clear the in-memory overlap entry, aggregate and per-port statistics, and the traffic-aggregator baseline; traffic quotas and traffic history MUST be preserved as billing artifacts.
 - **FR-004**: For an online Client, retirement MUST converge through a confirmed removal command or disconnect exactly the affected session; a failed removal notification MUST never roll back the durable deletion. Offline Clients require no transport action.
 - **FR-005**: A Grant change and the deletion of every Rule it de-authorizes MUST commit in one transaction, and the resulting retirement convergence MUST be ordered before any later deployment to the freed ranges on the same Client.
-- **FR-006**: Post-change authorization re-evaluation (the cascade) MUST evaluate the owning User's remaining Grants with no operator-role bypass and without constructing synthetic identities.
+- **FR-006**: Post-change authorization re-evaluation (the cascade) MUST retire exactly the Rules no longer covered by any of the owning User's remaining Grants, with no operator-role bypass — matching today's cascade outcomes. Replacing the current synthetic-identity mechanism belongs to the later AccessControl slice, not this one.
 - **FR-007**: Every deployment attempt MUST be persisted with a correlation identifier before its Client message is sent; a status report MUST be applied only when Rule Identifier, Client Identifier, and attempt correlation all match the current attempt, and superseded or unknown reports MUST be ignored.
 - **FR-008**: Reconnect replay MUST redeploy Pending as well as Active Rules, each under a fresh correlated attempt; Failed Rules MUST NOT be replayed automatically.
 - **FR-009**: A push whose outbound delivery provably never left the server MUST retain the Rule as durable Pending intent; the delete-on-send-failure behavior MUST be removed.
@@ -103,8 +103,9 @@ A maintainer changing ownership of authorization or deployment logic can rely on
 - **FR-012**: The persistence schema MUST separate the Client roster (stable identifier, display name, address, lifecycle status Awaiting Enrollment / Active / Revoked, credential generation counter, credential-authority fence) from Client credentials (per-generation records with Pending / Active / Revoked state), with at most one Pending and one Active credential per Client.
 - **FR-013**: Upgrade MUST backfill every existing Client credential row into one roster record (Active or Revoked, matching current semantics) plus one initial-generation credential record, idempotently and crash-safely; existing credentials MUST keep authenticating unchanged.
 - **FR-014**: Authorization and identity references MUST be constrained to target roster records only; no reference may target a credential record.
-- **FR-015**: The existing `/v1` operator surface (endpoints, request and response shapes, CLI behavior, Web UI) MUST remain unchanged, except for the four documented behavior deltas: cascades now converge connected Clients, stale status is rejected, Pending Rules replay on reconnect, and failed sends retain Pending intent.
-- **FR-016**: The retirement operation MUST be idempotent: retiring an already-retired Rule reports the outcome without error or side effects.
+- **FR-015**: The existing `/v1` operator surface (endpoints, request and response shapes, CLI behavior, Web UI) MUST remain unchanged, except for the six documented behavior deltas: cascades now converge connected Clients, stale status is rejected, Pending Rules replay on reconnect, failed sends retain Pending intent, late statistics reports for unknown or retired Rules are rejected instead of recreating entries, and manual Rule deletion now clears the traffic-aggregator baseline and owner-cap state like every other retirement path. The `/v1` not-found response for deleting an absent Rule keeps its current status code and CLI exit code.
+- **FR-016**: The retirement operation MUST be idempotent: retiring an already-retired Rule reports the already-retired outcome without side effects; the `/v1` handler maps that outcome to its existing not-found contract.
+- **FR-017**: Until staged enrollment ships, existing enrollment redemption and rotation MUST operate on the new schema by minting the next credential generation directly in Active state — advancing the Client's generation counter and authority fence — with no Pending stage, preserving today's observable redemption and rotation behavior; the Pending credential state remains unused until the staged-enrollment slice.
 
 ### Key Entities
 
@@ -122,14 +123,15 @@ A maintainer changing ownership of authorization or deployment logic can rely on
 - **SC-002**: All three retirement paths leave zero residual Rule state (listings, statistics, owner caps, overlap reservations) — verified by a parity test asserting identical post-conditions across the paths.
 - **SC-003**: Under randomized delay/reorder of status reports across reconnects, no superseded report ever alters current Rule state (0 occurrences across the race suite).
 - **SC-004**: Upgrading a previous-release data directory preserves connectivity for 100% of existing Clients with no re-enrollment, and roster statuses match prior active/revoked semantics 1:1.
-- **SC-005**: The pre-existing operator-surface test suite passes without modification, except tests covering the four documented behavior deltas.
-- **SC-006**: The characterization suite covers all five pinned areas and passes against both the pre-change and post-change codebase, with intended deltas visible as explicit test updates.
+- **SC-005**: The pre-existing operator-surface test suite passes without modification, except tests covering the six documented behavior deltas.
+- **SC-006**: The characterization suite covers all four pinned areas; tests outside the documented deltas pass unmodified on both the pre-change and post-change codebase, and each delta's test update lands in the same change as the delta itself.
 - **SC-007**: Data-plane throughput and tail latency remain within the constitution's 5% review threshold on the standard benchmarks.
 
 ## Assumptions
 
 - Explicit operator retry of Failed Rules, staged enrollment flows (invitation kinds, Pending-credential redemption, handshake-gated promotion), Grant re-targeting to stable identifiers, and the operator `/v2` surface are later slices per `docs/architecture/refactor-roadmap.md`; this slice only installs their schema and lifecycle foundations.
 - Roster backfill sources from existing credential rows; Clients that survive only in billing history remain historical and gain no roster record.
-- The edge control protocol is unchanged; existing message fields provide the attempt correlation (per ADR 0003).
-- The four behavior deltas shipped by this slice are intentional, approved in the design review of 2026-07-11, and are the only permitted observable changes.
+- UDP parity and traffic-policy parity characterization tests land with the data-plane slice that moves their ownership (roadmap step 5), not in this slice.
+- The edge control protocol is unchanged; existing message fields provide the attempt correlation (per ADR 0003), and the deployment-attempt persistence added for FR-007 is the same schema change FR-008's replay correlation relies on — the two ship together.
+- The six behavior deltas shipped by this slice are intentional, approved in the design reviews of 2026-07-11, and are the only permitted observable changes.
 - `docs/adr/0003`, `docs/adr/0004`, and `docs/adr/0008` are the binding design authority where this specification is silent.
