@@ -55,7 +55,8 @@ portunus-server remove-rule <rule_id>
 | Client 上的监听端口已被占用 | 规则状态 `Failed(port_in_use)`；移除后换用其他端口重试 |
 | Target 拒绝连接 / 超时 | 连接级错误；规则保持 `Active`，不会清空指标 |
 | 推送时 Client 已断开 | HTTP 4xx，码值 `client_not_connected` |
-| Client 重连后 | 规则在 Server 端持久化，会重新下发到该 Client |
+| 推送发送中途失败 | 规则以持久化 `Pending` 保留；重连后自动收敛 |
+| Client 重连后 | Active 与 Pending 规则在 Server 端持久化，会重新下发到该 Client |
 
 ### 指标
 

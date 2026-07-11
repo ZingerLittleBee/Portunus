@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Architecture-program slice 1 (`016-deployment-roster-foundations`):
+characterization suite, roster/credential schema split (ADR 0008), and
+the `RuleDeployment` retirement core (ADR 0003/0004). The `/v1` operator
+surface and the edge protobuf are frozen except the six behavior deltas
+listed below (spec FR-015).
+
+### Changed
+- **The six approved behavior deltas** — the only observable changes in
+  this slice:
+  1. Grant-revoke and user-delete cascades now converge connected
+     clients: retired rules are removed from the edge at once (REMOVE
+     notification, exact-session disconnect on failed delivery) instead
+     of lingering until reconnect.
+  2. A status report carrying a superseded deployment attempt is
+     rejected; only the current attempt may alter rule state.
+  3. Pending rules now replay to the client on reconnect (previously
+     only Active rules replayed).
+  4. A failed push send keeps the rule as durable Pending intent
+     instead of deleting it; the operator sees `client_not_connected`
+     and the rule converges on the next reconnect.
+  5. Late statistics reports for unknown or retired rules (or from the
+     wrong client) are dropped before ingestion instead of recreating
+     entries — no `_unknown` owner series is ever minted.
+  6. Manual rule deletion now clears the traffic-aggregator baseline
+     and owner-cap state exactly like the cascade retirement paths
+     (single fail-closed retirement operation for all three paths).
+- **Client roster split from credentials** (ADR 0008, SQLite V015/V016):
+  new `clients` table owns identity/lifecycle (display name, address,
+  status, credential-generation counter, authority fence); new
+  `client_credentials` table holds one hash-only row per generation
+  (at most one Active and one Pending per client). Existing
+  `client_tokens` rows backfill as generation-1 Active/Revoked
+  credentials, then the legacy table is dropped. No wire change; bearer
+  tokens keep verifying across the upgrade with no re-enrollment
+  (SC-004). No foreign key may target `client_credentials` (FR-014).
+- **Deployment-attempt correlation** (ADR 0003, SQLite V014): every
+  push/replay mints a persisted attempt id (`rules.current_attempt_id`,
+  echoed via the existing `request_id` field — no proto change); rule
+  pushes to one client serialize per-client; every lifecycle state now
+  reserves its listen range in the overlap check.
+
+### Added
+- **Characterization suite** pinning pre-016 behavior: grant-authorization
+  races, all three retirement paths, status/ack correlation, enrollment
+  redeem/rotation recovery — real SQLite + loopback sockets
+  (`crates/portunus-server/tests/characterization_*.rs`), plus seeded
+  race suites (`deployment_races.rs`) and migration tests
+  (`migration_v014.rs`, `migration_roster.rs`).
+
 ## [3.1.0] — 2026-07-02
 
 Data-plane hardening and performance pass on `portunus-forwarder`

@@ -193,6 +193,9 @@ The default is fine for typical TCP rule fleets.
 The client maintains a **single bidirectional gRPC stream** to the
 server, with automatic reconnect on disconnect. Rules pushed to a
 disconnected client are **rejected** at the server with
-`client_not_connected` (HTTP 4xx). They are not queued — the operator
-re-pushes after the client reconnects, or relies on the server's
-re-push on reconnection (rules persist server-side).
+`client_not_connected` (HTTP 4xx) — nothing is created. If the push
+passes that check but the send fails mid-flight, the rule is kept as
+durable **Pending** intent (the operator still sees
+`client_not_connected`). On reconnection the server re-pushes every
+Active *and* Pending rule for the client, so retained intent converges
+without a manual re-push.

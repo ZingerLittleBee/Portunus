@@ -88,9 +88,9 @@ priority order for a process reason: US4 (characterization) MUST land first
 
 ## Phase 7: Polish & cross-cutting
 
-- [ ] T031 [P] Full gates: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo bench -p portunus-forwarder --bench data_plane` ≤5% (SC-007)
-- [ ] T032 [P] CHANGELOG.md entry enumerating the six deltas (constitution audit-log rule); sweep `docs/content/docs/` for statements contradicted by deltas 1/3/4
-- [ ] T033 Delta-pairing audit: verify each of the six deltas landed with its characterization update in the same commit (`git log -- crates/portunus-server/tests/`), and the pre-existing operator suite is otherwise unmodified (SC-005, SC-006)
+- [X] T031 [P] Full gates: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo bench -p portunus-forwarder --bench data_plane` ≤5% (SC-007)
+- [X] T032 [P] CHANGELOG.md entry enumerating the six deltas (constitution audit-log rule); sweep `docs/content/docs/` for statements contradicted by deltas 1/3/4
+- [X] T033 Delta-pairing audit: verify each of the six deltas landed with its characterization update in the same commit (`git log -- crates/portunus-server/tests/`), and the pre-existing operator suite is otherwise unmodified (SC-005, SC-006)
 
 ## Dependencies
 
