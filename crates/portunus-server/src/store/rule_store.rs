@@ -27,7 +27,6 @@ impl SqliteRuleStore {
                 RuleState::Pending => ("pending", None),
                 RuleState::Active => ("active", None),
                 RuleState::Failed { reason } => ("failed", Some(reason.as_str())),
-                RuleState::Removed => ("removed", None),
             };
             // 011-rate-limiting-qos T015: rate_limit lands as seven
             // independently-nullable INTEGER columns. Absent envelope
@@ -41,8 +40,8 @@ impl SqliteRuleStore {
                     owner_user_id, health_check_interval_secs, created_at, updated_at, sni_pattern,
                     rl_bandwidth_in_bps, rl_bandwidth_out_bps, rl_new_connections_per_sec,
                     rl_concurrent_connections, rl_bandwidth_in_burst, rl_bandwidth_out_burst,
-                    rl_new_connections_burst
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    rl_new_connections_burst, current_attempt_id
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(id) DO UPDATE SET
                     client_id = excluded.client_id,
                     client_name = excluded.client_name,
@@ -65,7 +64,8 @@ impl SqliteRuleStore {
                     rl_concurrent_connections = excluded.rl_concurrent_connections,
                     rl_bandwidth_in_burst = excluded.rl_bandwidth_in_burst,
                     rl_bandwidth_out_burst = excluded.rl_bandwidth_out_burst,
-                    rl_new_connections_burst = excluded.rl_new_connections_burst",
+                    rl_new_connections_burst = excluded.rl_new_connections_burst,
+                    current_attempt_id = excluded.current_attempt_id",
                 params![
                     rule.id.0,
                     rule.client_id.to_string(),
@@ -91,6 +91,7 @@ impl SqliteRuleStore {
                     rl.and_then(|r| r.bandwidth_in_burst),
                     rl.and_then(|r| r.bandwidth_out_burst),
                     rl.and_then(|r| r.new_connections_burst),
+                    rule.current_attempt_id,
                 ],
             )
             .map_err(map_rusqlite)?;
@@ -126,6 +127,32 @@ impl SqliteRuleStore {
         self.store.with_write_tx(|tx| {
             tx.execute("DELETE FROM rules WHERE id = ?", params![rule_id.0])
                 .map_err(map_rusqlite)?;
+            Ok(())
+        })
+    }
+
+    /// 016 FR-003: single-transaction retirement commit — delete the rule
+    /// rows and any last-rule `rate_limit_owner` rows atomically. Used by
+    /// the manual-delete path and the cascade recompute passes (the
+    /// grant/user cascades fold the same statements into their own
+    /// identity transaction in `operator_store`).
+    pub fn delete_rules_and_owner_caps(
+        &self,
+        rule_ids: &[RuleId],
+        cap_sweeps: &[(ClientId, String)],
+    ) -> Result<(), StoreError> {
+        self.store.with_write_tx(|tx| {
+            for rule_id in rule_ids {
+                tx.execute("DELETE FROM rules WHERE id = ?", params![rule_id.0])
+                    .map_err(map_rusqlite)?;
+            }
+            for (client_id, owner_id) in cap_sweeps {
+                tx.execute(
+                    "DELETE FROM rate_limit_owner WHERE client_id = ? AND owner_id = ?",
+                    params![client_id.to_string(), owner_id],
+                )
+                .map_err(map_rusqlite)?;
+            }
             Ok(())
         })
     }
@@ -169,7 +196,7 @@ impl SqliteRuleStore {
                             owner_user_id, health_check_interval_secs, created_at, updated_at, sni_pattern,
                             rl_bandwidth_in_bps, rl_bandwidth_out_bps, rl_new_connections_per_sec,
                             rl_concurrent_connections, rl_bandwidth_in_burst, rl_bandwidth_out_burst,
-                            rl_new_connections_burst, client_id
+                            rl_new_connections_burst, client_id, current_attempt_id
                      FROM rules
                      WHERE client_name IS NOT NULL AND client_id IS NOT NULL
                      ORDER BY id ASC",
@@ -204,7 +231,6 @@ impl SqliteRuleStore {
                         "failed" => RuleState::Failed {
                             reason: state_reason.unwrap_or_else(|| "unspecified".into()),
                         },
-                        "removed" => RuleState::Removed,
                         _ => RuleState::Pending,
                     };
                     let owner_raw: String = row.get(11)?;
@@ -247,6 +273,7 @@ impl SqliteRuleStore {
                         health_check_interval_secs: row.get(12)?,
                         sni_pattern: row.get(15)?,
                         rate_limit,
+                        current_attempt_id: row.get(24)?,
                     })
                 })
                 .map_err(map_rusqlite)?;
@@ -418,6 +445,7 @@ mod tests {
             health_check_interval_secs: Some(30),
             sni_pattern: Some("api.example.com".into()),
             rate_limit: None,
+            current_attempt_id: None,
         };
 
         rule_store.upsert_rule(&rule).unwrap();
@@ -476,6 +504,7 @@ mod tests {
                 bandwidth_out_burst: Some(4_194_304),
                 new_connections_burst: Some(100),
             }),
+            current_attempt_id: None,
         };
         rule_store.upsert_rule(&rule).unwrap();
         let loaded = rule_store.get_rule(rule.id).unwrap().expect("rule exists");
@@ -518,6 +547,7 @@ mod tests {
             health_check_interval_secs: None,
             sni_pattern: None,
             rate_limit: None,
+            current_attempt_id: None,
         };
         rule_store.upsert_rule(&rule).unwrap();
         let loaded = rule_store.get_rule(rule.id).unwrap().expect("rule exists");
@@ -561,6 +591,7 @@ mod tests {
                 concurrent_connections: Some(64),
                 ..RateLimit::default()
             }),
+            current_attempt_id: None,
         };
         rule_store.upsert_rule(&rule).unwrap();
         let loaded = rule_store.get_rule(rule.id).unwrap().expect("rule exists");
@@ -607,6 +638,7 @@ mod tests {
             health_check_interval_secs: None,
             sni_pattern: None,
             rate_limit: None,
+            current_attempt_id: None,
         }
     }
 
@@ -674,16 +706,16 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_removed_state_and_v1_proxy_target() {
-        // Exercises the `RuleState::Removed` write arm plus the
-        // PROXY-protocol v1 write/read mapping that the existing
-        // round-trip test (v2 only) never reaches.
+    fn roundtrip_attempt_id_and_v1_proxy_target() {
+        // Exercises the `current_attempt_id` write/read pair (016 US2,
+        // research.md R-002) plus the PROXY-protocol v1 mapping that
+        // the existing round-trip test (v2 only) never reaches.
         let dir = tempdir().unwrap();
         let store = bootstrapped_store(&dir);
         let rule_store = SqliteRuleStore::new(store);
 
         let mut rule = sample_rule(20, UserId::reserved("_legacy"));
-        rule.state = RuleState::Removed;
+        rule.current_attempt_id = Some("01JZK0000000000000000ATTMPT".into());
         rule.targets = vec![RuleTarget {
             host: "10.0.0.1".into(),
             port: 8443,
@@ -696,10 +728,23 @@ mod tests {
             .get_rule(RuleId(20))
             .unwrap()
             .expect("rule exists");
-        assert_eq!(loaded.state, RuleState::Removed);
+        assert_eq!(
+            loaded.current_attempt_id.as_deref(),
+            Some("01JZK0000000000000000ATTMPT")
+        );
         assert_eq!(
             loaded.targets[0].proxy_protocol,
             Some(portunus_core::ProxyProtocolVersion::V1)
+        );
+
+        // Re-upsert with a fresh attempt id — the ON CONFLICT arm must
+        // overwrite, and clearing back to NULL must round-trip too.
+        rule.current_attempt_id = Some("01JZK0000000000000000ATTMP2".into());
+        rule_store.upsert_rule(&rule).unwrap();
+        let loaded = rule_store.get_rule(RuleId(20)).unwrap().unwrap();
+        assert_eq!(
+            loaded.current_attempt_id.as_deref(),
+            Some("01JZK0000000000000000ATTMP2")
         );
     }
 

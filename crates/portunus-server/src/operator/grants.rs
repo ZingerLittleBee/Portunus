@@ -188,43 +188,79 @@ pub async fn delete_grant(
     Extension(identity): Extension<OperatorIdentity>,
     Path(grant_id): Path<String>,
 ) -> Result<Json<DeleteGrantResponse>, ApiError> {
+    use crate::deployment::{RetireCause, retire};
+
     rbac::require_role(&identity, OperatorRole::Superadmin)?;
     let gid = ulid::Ulid::from_string(&grant_id)
         .map(GrantId)
         .map_err(|_| api_rbac(RbacError::GrantNotFound))?;
 
-    let grant = state.operator_store.revoke_grant(&gid).map_err(api_store)?;
-
-    // Cascade: re-evaluate every rule owned by `grant.user_id` against
-    // the user's REMAINING grants. Any rule that no longer passes
-    // enforce_push is removed.
+    // 016 US1 (FR-005): compute the delete set BEFORE the transaction,
+    // then commit grant deletion + rule rows + last-rule owner-cap rows
+    // atomically, then run the shared retirement effects.
+    let grant = state
+        .operator_store
+        .get_grant(&gid)
+        .ok_or_else(|| api_rbac(RbacError::GrantNotFound))?;
     let owner = grant.user_id.clone();
-    let remaining = state.operator_store.grants_for(&owner);
-    // We need an OperatorIdentity for enforce_push. Build a stand-in
-    // matching the grant's owner with role User (Superadmin would
-    // bypass the check).
-    let synthetic = OperatorIdentity {
-        user_id: owner.clone(),
-        role: OperatorRole::User,
-    };
-    let owned_rules = state.rules.list_owned_by(&owner).await;
-    let mut removed = Vec::new();
-    for rule in owned_rules {
-        let push_req = rbac::PushRequest {
-            client: &rule.client_name,
-            listen_port_start: rule.listen_port,
-            listen_port_end: rule.listen_port_end.unwrap_or(rule.listen_port),
-            protocol: match rule.protocol {
-                crate::rules::Protocol::Tcp => rbac::PushProtocol::Tcp,
-                crate::rules::Protocol::Udp => rbac::PushProtocol::Udp,
-            },
-        };
-        if rbac::enforce_push(&synthetic, &push_req, &remaining).is_err() {
-            // Best-effort remove; skip on NotFound (concurrent removal).
-            let _ = state.rules.remove(rule.id).await;
-            let _ = state.rule_store.delete_rule(rule.id);
-            removed.push(rule.id.0);
+    let remaining: Vec<_> = state
+        .operator_store
+        .grants_for(&owner)
+        .into_iter()
+        .filter(|g| g.id != gid)
+        .collect();
+    let doomed = retire::uncovered_rules(&state, &owner, &remaining).await;
+    let sweeps = retire::plan_cap_sweeps(&state, &doomed).await;
+    let sweep_rows: Vec<(String, String)> = sweeps
+        .iter()
+        .map(|(cid, o)| (cid.to_string(), o.clone()))
+        .collect();
+    let rule_ids: Vec<u64> = doomed.iter().map(|r| r.id.0).collect();
+    state
+        .operator_store
+        .revoke_grant_cascading(&gid, &rule_ids, &sweep_rows)
+        .map_err(api_store)?;
+    let mut removed: Vec<u64> = rule_ids;
+    let batch = retire::batch(
+        RetireCause::GrantRevoked {
+            grant_id: gid.to_string(),
+        },
+        doomed,
+        &sweeps,
+    );
+    retire::execute(&state, batch).await;
+
+    // Post-commit recompute: a push that passed authorization before the
+    // commit may have persisted after the pre-tx compute. With the grant
+    // rows now gone, any such rule fails re-evaluation here (and the push
+    // path's own post-persist re-check covers the mirror interleaving).
+    for _ in 0..4 {
+        let remaining = state.operator_store.grants_for(&owner);
+        let stragglers = retire::uncovered_rules(&state, &owner, &remaining).await;
+        if stragglers.is_empty() {
+            break;
         }
+        let sweeps = retire::plan_cap_sweeps(&state, &stragglers).await;
+        let ids: Vec<portunus_core::RuleId> = stragglers.iter().map(|r| r.id).collect();
+        state
+            .rule_store
+            .delete_rules_and_owner_caps(&ids, &sweeps)
+            .map_err(|e| {
+                ApiError::new(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    format!("cascade recompute: {e}"),
+                )
+            })?;
+        removed.extend(stragglers.iter().map(|r| r.id.0));
+        let batch = retire::batch(
+            RetireCause::GrantRevoked {
+                grant_id: gid.to_string(),
+            },
+            stragglers,
+            &sweeps,
+        );
+        retire::execute(&state, batch).await;
     }
 
     info!(

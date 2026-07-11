@@ -168,7 +168,7 @@ impl ClientEnrollmentStore {
             // consume / token-mint write. For a legacy pre-V010 NULL
             // row this calls the fail-closed resolver; on failure we
             // early-return here so the `UPDATE consumed_at` and the
-            // `client_tokens` insert/rotate below never run — the
+            // roster insert/rotate below never run — the
             // transaction commits with zero mutations and the
             // enrollment stays redeemable (idempotent / retryable
             // once the operator fixes the advertised-endpoint config).
@@ -191,101 +191,73 @@ impl ClientEnrollmentStore {
                 if let Some(id) = row.client_id.clone() {
                     let current: Option<String> = tx
                         .query_row(
-                            "SELECT client_name FROM client_tokens WHERE client_id = ?",
+                            "SELECT client_name FROM clients WHERE client_id = ?",
                             rusqlite::params![id],
                             |r| r.get(0),
                         )
                         .optional()
                         .map_err(map_rusqlite)?;
                     if let Some(current_name) = current {
-                        // Rotate the existing client's token by id; return its
+                        // Rotate by id (016 US3 / FR-017 interim flow,
+                        // research.md R-006): mint the next generation
+                        // directly Active, revoke the prior Active, and
+                        // advance counter + fence — one transaction, one
+                        // implementation (client_store). Return the
                         // CURRENT display name (post-rename).
-                        tx.execute(
-                            "UPDATE client_tokens \
-                             SET token_hash = ?, issued_at = ?, revoked_at = NULL, \
-                                 client_address = COALESCE(?, client_address) \
-                             WHERE client_id = ?",
-                            rusqlite::params![
-                                client_token_hash,
-                                consumed_at,
-                                row.client_address.as_deref(),
-                                id
-                            ],
-                        )
-                        .map_err(map_rusqlite)?;
+                        crate::store::client_store::rotate_active_credential(
+                            tx,
+                            &id,
+                            &client_token_hash,
+                            row.client_address.as_deref(),
+                            &consumed_at,
+                        )?;
                         let resolved =
                             ClientName::new(current_name).map_err(|e| StoreError::Corruption {
-                                detail: format!("client_tokens invalid client_name: {e}"),
+                                detail: format!("clients invalid client_name: {e}"),
                             })?;
                         (id, resolved, true)
                     } else {
                         // The client was deleted between create and redeem;
                         // re-materialize it under the SAME id so its rules /
                         // quotas / history (keyed on the id) reattach.
-                        tx.execute(
-                            "INSERT INTO client_tokens \
-                                 (client_id, client_name, token_hash, issued_at, revoked_at, client_address) \
-                                 VALUES (?, ?, ?, ?, NULL, ?)",
-                            rusqlite::params![
-                                id,
-                                client_name.as_str(),
-                                client_token_hash,
-                                consumed_at,
-                                row.client_address.as_deref()
-                            ],
-                        )
-                        .map_err(map_rusqlite)?;
+                        crate::store::client_store::insert_new_client(
+                            tx,
+                            &id,
+                            client_name.as_str(),
+                            row.client_address.as_deref(),
+                            &client_token_hash,
+                            &consumed_at,
+                        )?;
                         (id, client_name, false)
                     }
                 } else {
-                    let existing: bool = tx
+                    let existing_id: Option<String> = tx
                         .query_row(
-                            "SELECT 1 FROM client_tokens WHERE client_name = ? LIMIT 1",
+                            "SELECT client_id FROM clients WHERE client_name = ? LIMIT 1",
                             rusqlite::params![client_name.as_str()],
-                            |_| Ok(true),
+                            |r| r.get(0),
                         )
-                        .or_else(|e| match e {
-                            rusqlite::Error::QueryReturnedNoRows => Ok(false),
-                            other => Err(other),
-                        })
+                        .optional()
                         .map_err(map_rusqlite)?;
-                    if existing {
-                        let id: String = tx
-                            .query_row(
-                                "SELECT client_id FROM client_tokens WHERE client_name = ?",
-                                rusqlite::params![client_name.as_str()],
-                                |r| r.get(0),
-                            )
-                            .map_err(map_rusqlite)?;
-                        tx.execute(
-                            "UPDATE client_tokens \
-                             SET token_hash = ?, issued_at = ?, revoked_at = NULL, \
-                                 client_address = COALESCE(?, client_address) \
-                             WHERE client_name = ?",
-                            rusqlite::params![
-                                client_token_hash,
-                                consumed_at,
-                                row.client_address.as_deref(),
-                                client_name.as_str()
-                            ],
-                        )
-                        .map_err(map_rusqlite)?;
+                    if let Some(id) = existing_id {
+                        crate::store::client_store::rotate_active_credential(
+                            tx,
+                            &id,
+                            &client_token_hash,
+                            row.client_address.as_deref(),
+                            &consumed_at,
+                        )?;
                         (id, client_name, true)
                     } else {
                         let id = ClientId::new().to_string();
-                        tx.execute(
-                            "INSERT INTO client_tokens \
-                                 (client_id, client_name, token_hash, issued_at, revoked_at, client_address) \
-                                 VALUES (?, ?, ?, ?, NULL, ?)",
-                            rusqlite::params![
-                                id,
-                                client_name.as_str(),
-                                client_token_hash,
-                                consumed_at,
-                                row.client_address.as_deref()
-                            ],
-                        )
-                        .map_err(map_rusqlite)?;
+                        crate::store::client_store::insert_new_client(
+                            tx,
+                            &id,
+                            client_name.as_str(),
+                            row.client_address.as_deref(),
+                            &client_token_hash,
+                            &consumed_at,
+                        )?;
                         (id, client_name, false)
                     }
                 };
@@ -298,7 +270,7 @@ impl ClientEnrollmentStore {
 
             let client_id = client_id.parse::<ClientId>().map_err(|e| {
                 StoreError::Corruption {
-                    detail: format!("client_tokens invalid client_id: {e}"),
+                    detail: format!("clients invalid client_id: {e}"),
                 }
             })?;
 
@@ -404,7 +376,7 @@ fn client_for_id(
 ) -> Result<ExistingClient, StoreError> {
     let client_address = tx
         .query_row(
-            "SELECT client_address FROM client_tokens WHERE client_id = ?",
+            "SELECT client_address FROM clients WHERE client_id = ?",
             rusqlite::params![client_id.to_string()],
             |row| row.get::<_, Option<String>>(0),
         )
@@ -426,7 +398,7 @@ fn client_for_name_with_id(
 ) -> Result<Option<(String, ExistingClient)>, StoreError> {
     let row = tx
         .query_row(
-            "SELECT client_id, client_address FROM client_tokens WHERE client_name = ? LIMIT 1",
+            "SELECT client_id, client_address FROM clients WHERE client_name = ? LIMIT 1",
             rusqlite::params![client_name.as_str()],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )
@@ -490,7 +462,9 @@ mod tests {
         store
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT token_hash FROM client_tokens WHERE client_name = ?",
+                    "SELECT cr.token_hash FROM client_credentials cr \
+                     JOIN clients c ON c.client_id = cr.client_id \
+                     WHERE c.client_name = ? AND cr.state = 'active'",
                     rusqlite::params![client_name],
                     |row| row.get::<_, String>(0),
                 )
@@ -537,16 +511,13 @@ mod tests {
         let prior_token = "prior-token-for-existing-client";
         store
             .with_write_tx(|tx| {
-                tx.execute(
-                    "INSERT INTO client_tokens \
-                     (client_id, client_name, token_hash, issued_at, revoked_at, client_address) \
-                     VALUES (?, ?, ?, ?, NULL, NULL)",
-                    rusqlite::params![
-                        ClientId::new().to_string(),
-                        name,
-                        fingerprint::hex(&token::hash_token(prior_token)),
-                        now.to_rfc3339(),
-                    ],
+                crate::store::client_store::insert_new_client(
+                    tx,
+                    &ClientId::new().to_string(),
+                    name,
+                    None,
+                    &fingerprint::hex(&token::hash_token(prior_token)),
+                    &now.to_rfc3339(),
                 )
                 .unwrap();
                 tx.execute(
@@ -582,16 +553,13 @@ mod tests {
         let client_id = ClientId::new();
         store
             .with_write_tx(|tx| {
-                tx.execute(
-                    "INSERT INTO client_tokens \
-                     (client_id, client_name, token_hash, issued_at, revoked_at, client_address) \
-                     VALUES (?, ?, ?, ?, NULL, NULL)",
-                    rusqlite::params![
-                        client_id.to_string(),
-                        "old-name",
-                        fingerprint::hex(&token::hash_token("seed-token")),
-                        now.to_rfc3339(),
-                    ],
+                crate::store::client_store::insert_new_client(
+                    tx,
+                    &client_id.to_string(),
+                    "old-name",
+                    None,
+                    &fingerprint::hex(&token::hash_token("seed-token")),
+                    &now.to_rfc3339(),
                 )
                 .unwrap();
                 Ok(())
@@ -614,7 +582,7 @@ mod tests {
         store
             .with_write_tx(|tx| {
                 tx.execute(
-                    "UPDATE client_tokens SET client_name = ? WHERE client_id = ?",
+                    "UPDATE clients SET client_name = ? WHERE client_id = ?",
                     rusqlite::params!["new-name", client_id.to_string()],
                 )
                 .unwrap();
@@ -636,7 +604,7 @@ mod tests {
         // Exactly one client row — no fork under the stale name.
         let client_count: i64 = store
             .with_conn(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM client_tokens", [], |r| r.get(0))
+                conn.query_row("SELECT COUNT(*) FROM clients", [], |r| r.get(0))
                     .map_err(map_rusqlite)
             })
             .unwrap();
@@ -778,17 +746,13 @@ mod tests {
         let now = Utc::now();
         store
             .with_write_tx(|tx| {
-                tx.execute(
-                    "INSERT INTO client_tokens \
-                     (client_id, client_name, token_hash, issued_at, revoked_at, client_address) \
-                     VALUES (?, ?, ?, ?, NULL, ?)",
-                    rusqlite::params![
-                        id.to_string(),
-                        name,
-                        fingerprint::hex(&token::hash_token("seed-token")),
-                        now.to_rfc3339(),
-                        address,
-                    ],
+                crate::store::client_store::insert_new_client(
+                    tx,
+                    &id.to_string(),
+                    name,
+                    address,
+                    &fingerprint::hex(&token::hash_token("seed-token")),
+                    &now.to_rfc3339(),
                 )
                 .unwrap();
                 Ok(())
@@ -1179,7 +1143,7 @@ mod tests {
         let count: i64 = store
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT COUNT(*) FROM client_tokens WHERE client_name = ?",
+                    "SELECT COUNT(*) FROM clients WHERE client_name = ?",
                     rusqlite::params!["fresh-client"],
                     |r| r.get(0),
                 )
@@ -1215,7 +1179,7 @@ mod tests {
         store
             .with_write_tx(|tx| {
                 tx.execute(
-                    "DELETE FROM client_tokens WHERE client_id = ?",
+                    "DELETE FROM clients WHERE client_id = ?",
                     rusqlite::params![client_id.to_string()],
                 )
                 .unwrap();
@@ -1279,16 +1243,13 @@ mod tests {
         // Seed a client_tokens row with a control-char name (raw SQL).
         store
             .with_write_tx(|tx| {
-                tx.execute(
-                    "INSERT INTO client_tokens \
-                     (client_id, client_name, token_hash, issued_at, revoked_at, client_address) \
-                     VALUES (?, ?, ?, ?, NULL, NULL)",
-                    rusqlite::params![
-                        client_id.to_string(),
-                        "bad\u{0007}current",
-                        fingerprint::hex(&token::hash_token("seed-token")),
-                        now.to_rfc3339(),
-                    ],
+                crate::store::client_store::insert_new_client(
+                    tx,
+                    &client_id.to_string(),
+                    "bad\u{0007}current",
+                    None,
+                    &fingerprint::hex(&token::hash_token("seed-token")),
+                    &now.to_rfc3339(),
                 )
                 .unwrap();
                 Ok(())
@@ -1305,7 +1266,7 @@ mod tests {
         match err {
             RedeemEnrollmentError::Store(StoreError::Corruption { detail }) => {
                 assert!(
-                    detail.contains("client_tokens invalid client_name"),
+                    detail.contains("clients invalid client_name"),
                     "got: {detail}"
                 );
             }
@@ -1329,16 +1290,13 @@ mod tests {
         // current-name decode passes and we reach the id parse.
         store
             .with_write_tx(|tx| {
-                tx.execute(
-                    "INSERT INTO client_tokens \
-                     (client_id, client_name, token_hash, issued_at, revoked_at, client_address) \
-                     VALUES (?, ?, ?, ?, NULL, NULL)",
-                    rusqlite::params![
-                        garbage_id,
-                        "good-name",
-                        fingerprint::hex(&token::hash_token("seed-token")),
-                        now.to_rfc3339(),
-                    ],
+                crate::store::client_store::insert_new_client(
+                    tx,
+                    garbage_id,
+                    "good-name",
+                    None,
+                    &fingerprint::hex(&token::hash_token("seed-token")),
+                    &now.to_rfc3339(),
                 )
                 .unwrap();
                 Ok(())
@@ -1352,7 +1310,7 @@ mod tests {
         match err {
             RedeemEnrollmentError::Store(StoreError::Corruption { detail }) => {
                 assert!(
-                    detail.contains("client_tokens invalid client_id"),
+                    detail.contains("clients invalid client_id"),
                     "got: {detail}"
                 );
             }
@@ -1415,7 +1373,7 @@ mod tests {
         let count: i64 = store
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT COUNT(*) FROM client_tokens WHERE client_name = ?",
+                    "SELECT COUNT(*) FROM clients WHERE client_name = ?",
                     rusqlite::params!["rotate-me"],
                     |r| r.get(0),
                 )
@@ -1544,7 +1502,7 @@ mod tests {
         store
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT client_address FROM client_tokens WHERE client_id = ?",
+                    "SELECT client_address FROM clients WHERE client_id = ?",
                     rusqlite::params![client_id],
                     |row| row.get::<_, Option<String>>(0),
                 )
@@ -1714,7 +1672,7 @@ mod tests {
         // No fork: still exactly one client row.
         let count: i64 = store
             .with_conn(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM client_tokens", [], |r| r.get(0))
+                conn.query_row("SELECT COUNT(*) FROM clients", [], |r| r.get(0))
                     .map_err(map_rusqlite)
             })
             .unwrap();

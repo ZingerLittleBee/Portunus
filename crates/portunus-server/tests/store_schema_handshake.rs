@@ -41,8 +41,9 @@ fn fresh_store_has_current_schema() {
     let store = Store::open(dir.path()).expect("open fresh");
     let v = store.schema_version().expect("read schema version");
     assert_eq!(
-        v, 13,
-        "current target schema is 13 (V001..V010 + V011 client_id re-key + V012 PK flip + V013 credential purge)"
+        v, 16,
+        "current target schema is 16 (V001..V013 + V014 attempt correlation + \
+         V015 roster/credential split + V016 client_tokens drop)"
     );
     assert_eq!(v, Store::target_schema_version());
 
@@ -53,7 +54,6 @@ fn fresh_store_has_current_schema() {
             assert!(table_exists(conn, "web_sessions"));
             assert!(table_exists(conn, "login_attempts"));
             assert!(table_exists(conn, "onboarding_setup"));
-            assert!(column_exists(conn, "client_tokens", "client_address"));
             assert!(table_exists(conn, "client_enrollments"));
             assert!(table_exists(conn, "server_settings"));
             assert!(column_exists(
@@ -62,9 +62,15 @@ fn fresh_store_has_current_schema() {
                 "advertised_endpoint"
             ));
             // V011 (015-client-stable-id): stable client_id re-key.
-            assert!(column_exists(conn, "client_tokens", "client_id"));
             assert!(column_exists(conn, "rules", "client_id"));
             assert!(column_exists(conn, "client_enrollments", "client_id"));
+            // V014 (016 US2): deployment-attempt fence column.
+            assert!(column_exists(conn, "rules", "current_attempt_id"));
+            // V015/V016 (016 US3, ADR 0008): roster/credential split —
+            // client_tokens is gone, replaced by clients + client_credentials.
+            assert!(column_exists(conn, "clients", "authority_fence"));
+            assert!(column_exists(conn, "client_credentials", "generation"));
+            assert!(!table_exists(conn, "client_tokens"));
             // V012: the four per-client tables are PK-flipped onto
             // client_id. rate_limit_owner drops client_name entirely; the
             // traffic tables keep it as a plain display column (the wire

@@ -175,5 +175,7 @@ LimitNOFILE=65535
 
 Client 维护 **一条** 到 Server 的双向 gRPC 流，断线后自动重连。Server
 会在 Client 断线时把推给该 Client 的规则以 HTTP 4xx + `client_not_connected`
-拒绝；规则不会排队。Client 重连后操作员自行重推，或依赖 Server 端的重推
-（规则 Server 端持久化）。
+拒绝——不会创建任何东西。如果推送通过了连接检查、但发送中途失败，规则会
+以持久化的 **Pending** 意图保留（操作员仍看到 `client_not_connected`）。
+Client 重连后，Server 会重推该 Client 的所有 Active *与* Pending 规则，
+保留的意图自动收敛，无需手工重推。

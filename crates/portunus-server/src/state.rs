@@ -116,6 +116,11 @@ pub struct AppState {
             >,
         >,
     >,
+    /// 016 US2 (T023): per-Client deployment serialization. Push,
+    /// retirement effects, and reconnect replay take this lock around
+    /// their index-mutation + frame-enqueue critical sections so the
+    /// control-stream frame order always matches the index order.
+    pub deploy_locks: crate::deployment::ClientDeployLocks,
 }
 
 impl AppState {
@@ -230,6 +235,7 @@ impl AppState {
             traffic_quotas,
             traffic_aggregator,
             traffic_quota_exhaust_rx,
+            deploy_locks: crate::deployment::ClientDeployLocks::default(),
         })
     }
 

@@ -55,7 +55,8 @@ In-flight connections drain up to `shutdown_drain_timeout_secs`
 | Listen port already in use on client | Rule state `Failed(port_in_use)`; remove + retry on a free port |
 | Target connect refused / timed out | Connection-level error; rule stays `Active`, no metric scrubbing |
 | Client disconnected when rule pushed | HTTP 4xx with `client_not_connected` |
-| Client reconnects | Rules persist server-side and re-push to the same client |
+| Push send fails mid-flight | Rule retained as durable `Pending`; converges on reconnect |
+| Client reconnects | Active and Pending rules persist server-side and re-push to the same client |
 
 ### Metrics
 

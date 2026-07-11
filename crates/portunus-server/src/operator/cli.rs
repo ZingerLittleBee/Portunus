@@ -434,7 +434,6 @@ impl From<RuleStoreError> for OperatorError {
                 offending_port: Some(offending_port),
             },
             RuleStoreError::NotFound => Self::RuleNotFound,
-            RuleStoreError::InvalidTransition => Self::ActivationFailed("invalid_state".into()),
             RuleStoreError::ExceedsCap { requested, cap } => Self::ExceedsCap { requested, cap },
             RuleStoreError::RangeInvalid(e) => Self::RangeInvalid(e.to_string()),
             RuleStoreError::UnsupportedProtocol {
@@ -1016,6 +1015,11 @@ pub async fn push_rule(
     let Some(client_id) = state.clients.client_id_by_name(&client_name).await else {
         return Err(OperatorError::ClientNotConnected(client_name));
     };
+    // 016 US2 (T023): serialize the index-mutation + enqueue critical
+    // section with retirement effects and reconnect replay on this
+    // client. Dropped before the ack wait so pushes still overlap on
+    // the wire.
+    let deploy_guard = state.deploy_locks.acquire(client_id).await;
 
     // 004-udp-forward T017: capability gating. UDP rules can only be
     // pushed to a client whose Hello declared UDP support. v0.3 clients
@@ -1050,11 +1054,31 @@ pub async fn push_rule(
             identity.user_id.clone(),
         )
         .await?;
+    // 016 US2 (T019, research.md R-002): the wire request_id IS the
+    // deployment-attempt id. Stamp it on the rule BEFORE the durable
+    // persist so the fence lands in the same write; status frames with
+    // any other id are late/stale and get rejected.
+    let request_id = crate::deployment::attempt::mint();
+    let rule = state
+        .rules
+        .set_current_attempt(rule.id, request_id.clone())
+        .await
+        .map_err(OperatorError::from)?;
     state
         .rule_store
         .upsert_rule(&rule)
         .map_err(|e| OperatorError::ActivationFailed(format!("persist_rule: {e}")))?;
-    let request_id = RequestId::new().to_string();
+    // 016 US1: a grant revoked between the pre-flight check and the
+    // durable persist computed its cascade delete-set without this rule.
+    // Re-validate against fresh grants and self-retire on failure —
+    // together with the cascade's post-commit recompute this closes the
+    // authorization-leak arm (characterization_grants.rs race pin).
+    let fresh_grants = state.operator_auth.grants_for(&identity.user_id);
+    if let Err(denied) = crate::operator::rbac::enforce_push(identity, &push_req, &fresh_grants) {
+        let _ = state.rules.remove(rule.id).await;
+        let _ = state.rule_store.delete_rule(rule.id);
+        return Err(OperatorError::Rbac(denied));
+    }
     let (tx, rx) = oneshot::channel();
     {
         let mut guard = waiters.lock().await;
@@ -1132,15 +1156,15 @@ pub async fn push_rule(
         })),
     };
     if outbound.send(Ok(update)).await.is_err() {
-        // Stream torn down between handles() and send — treat like
-        // client_not_connected. Drop the pending entry so re-push can succeed
-        // after a reconnect.
-        let _ = state.rules.remove(rule.id).await;
-        let _ = state.rule_store.delete_rule(rule.id);
+        // Stream torn down between handles() and send. 016 US2 FR-011
+        // (DELTA 4): the created rule SURVIVES as durable Pending — the
+        // reconnect replay re-delivers it under a fresh attempt. Only
+        // the waiter is dropped.
         let mut guard = waiters.lock().await;
         guard.remove(&request_id);
         return Err(OperatorError::ClientNotConnected(client_name));
     }
+    drop(deploy_guard);
 
     match tokio::time::timeout(ack_timeout, rx).await {
         Ok(Ok(status)) => {
@@ -1268,6 +1292,9 @@ pub async fn push_rule_multi_target(
     let Some(client_id) = state.clients.client_id_by_name(&client_name).await else {
         return Err(OperatorError::ClientNotConnected(client_name));
     };
+    // 016 US2 (T023): serialize with retirement/replay — mirrors
+    // push_rule; dropped before the ack wait.
+    let deploy_guard = state.deploy_locks.acquire(client_id).await;
 
     // Capability gate (mirrors push_rule). UDP multi-target rules need
     // a UDP-capable client just like single-target UDP rules.
@@ -1304,11 +1331,40 @@ pub async fn push_rule_multi_target(
             rate_limit,
         )
         .await?;
+    // 016 US2 (T019): mint + persist the attempt fence in the same
+    // durable write — mirrors push_rule.
+    let request_id = crate::deployment::attempt::mint();
+    let rule = state
+        .rules
+        .set_current_attempt(rule.id, request_id.clone())
+        .await
+        .map_err(OperatorError::from)?;
     state
         .rule_store
         .upsert_rule(&rule)
         .map_err(|e| OperatorError::ActivationFailed(format!("persist_rule: {e}")))?;
-    let request_id = RequestId::new().to_string();
+    // 016 US1: post-persist authorization re-check — mirrors push_rule.
+    // The HTTP handler ran RBAC pre-flight; a grant revoked in between
+    // would miss this rule in its cascade compute, so re-validate against
+    // fresh grants and self-retire on failure.
+    {
+        let push_req = crate::operator::rbac::PushRequest {
+            client: &client_name,
+            listen_port_start: listen.start(),
+            listen_port_end: listen.end(),
+            protocol: match proto {
+                Protocol::Tcp => crate::operator::rbac::PushProtocol::Tcp,
+                Protocol::Udp => crate::operator::rbac::PushProtocol::Udp,
+            },
+        };
+        let fresh_grants = state.operator_auth.grants_for(&identity.user_id);
+        if let Err(denied) = crate::operator::rbac::enforce_push(identity, &push_req, &fresh_grants)
+        {
+            let _ = state.rules.remove(rule.id).await;
+            let _ = state.rule_store.delete_rule(rule.id);
+            return Err(OperatorError::Rbac(denied));
+        }
+    }
     let (tx, rx) = oneshot::channel();
     {
         let mut guard = waiters.lock().await;
@@ -1390,12 +1446,13 @@ pub async fn push_rule_multi_target(
         })),
     };
     if outbound.send(Ok(update)).await.is_err() {
-        let _ = state.rules.remove(rule.id).await;
-        let _ = state.rule_store.delete_rule(rule.id);
+        // 016 US2 FR-011 (DELTA 4): the created rule survives as durable
+        // Pending for the reconnect replay — mirrors push_rule.
         let mut guard = waiters.lock().await;
         guard.remove(&request_id);
         return Err(OperatorError::ClientNotConnected(client_name));
     }
+    drop(deploy_guard);
 
     match tokio::time::timeout(ack_timeout, rx).await {
         Ok(Ok(status)) => {
@@ -1474,99 +1531,32 @@ pub async fn push_rule_multi_target(
     }
 }
 
-/// `remove-rule <rule_id>`. Removes the rule from the store and, if the client
-/// is connected, fires a `RuleUpdate{REMOVE}`. The Removed echo is informational
-/// (logged in the gRPC service) — operator-api.md says success is "rule gone
-/// from the store", not "client confirmed teardown".
+/// `remove-rule <rule_id>`. 016 US1: manual delete is one of the three
+/// callers of the shared fail-closed retirement operation
+/// (`deployment::retire`) — durable delete + last-rule owner-cap row in
+/// one transaction, then in-memory/stats/aggregator cleanup and client
+/// convergence (confirmed REMOVE or exact-session disconnect). The
+/// 404/exit-8 contract for an absent rule is unchanged (FR-015/FR-016:
+/// already-retired maps onto `RuleNotFound`).
 pub async fn remove_rule(state: &AppState, rule_id: RuleId) -> Result<Rule, OperatorError> {
     let removed = state.rules.remove(rule_id).await?;
-    let _ = state.rule_store.delete_rule(rule_id);
-    let owner = removed.owner_user_id.to_string();
+    let sweeps =
+        crate::deployment::retire::plan_cap_sweeps(state, std::slice::from_ref(&removed)).await;
     state
-        .stats_cache
-        .drop_rule(
-            rule_id,
-            &removed.client_name,
-            owner.as_str(),
-            &state.metrics,
-        )
-        .await;
-    // T046 (002-port-range-forward): a removed rule's per-port detail
-    // is no longer meaningful — clear it so a subsequent `rule-stats
-    // <id> --per-port` returns 404 (RuleNotFound) instead of stale data.
-    state.per_port_stats.drop_rule(rule_id).await;
-    let request_id = RequestId::new().to_string();
-    if let Some((outbound, _waiters)) = state.clients.handles_by_name(&removed.client_name).await {
-        let update = ServerMessage {
-            payload: Some(server_message::Payload::RuleUpdate(RuleUpdate {
-                request_id: request_id.clone(),
-                action: RuleAction::Remove as i32,
-                rule: Some(ProtoRule {
-                    rule_id: rule_id.0,
-                    listen_port: u32::from(removed.listen_port),
-                    target_host: removed.target_host.clone(),
-                    target_port: u32::from(removed.target_port),
-                    protocol: ProtoProto::Tcp as i32,
-                    listen_port_end: removed.listen_port_end.map_or(0, u32::from),
-                    target_port_end: removed.target_port_end.map_or(0, u32::from),
-                    prefer_ipv6: removed.prefer_ipv6,
-                    // 007-multi-target-failover (Phase 2 stub): REMOVE
-                    // pushes only need rule_id, but we keep the message
-                    // shape canonical. Empty/zero on the wire.
-                    targets: Vec::new(),
-                    health_check_interval_secs: 0,
-                    // 009-tls-sni-routing T015: REMOVE only reads rule_id
-                    // on the receiving side; SNI is irrelevant here.
-                    sni_pattern: None,
-                    // 011-rate-limiting-qos: REMOVE-only path; caps
-                    // and owner_id are irrelevant — the receiver
-                    // only reads rule_id.
-                    rate_limit: None,
-                    owner_id: None,
-                }),
-            })),
-        };
-        if outbound.send(Ok(update)).await.is_err() {
-            warn!(
-                event = "audit.rule_remove",
-                outcome = "client_unreachable",
-                request_id = %request_id,
-                rule_id = %rule_id,
-                client_name = %removed.client_name,
-            );
-        }
-    }
+        .rule_store
+        .delete_rules_and_owner_caps(&[rule_id], &sweeps)?;
+    let batch = crate::deployment::retire::batch(
+        crate::deployment::RetireCause::Manual,
+        vec![removed.clone()],
+        &sweeps,
+    );
+    crate::deployment::retire::execute(state, batch).await;
     info!(
         event = "audit.rule_remove",
         outcome = "success",
-        request_id = %request_id,
         rule_id = %rule_id,
         client_name = %removed.client_name,
     );
-    // 011-rate-limiting-qos T027: owner-cap GC sweep. If this was the
-    // owner's last rule on `client_name`, drop their cap envelope so
-    // a subsequent reconnect of the client doesn't re-receive an
-    // OwnerRateLimitUpdate for an owner with zero rules.
-    let rules_remaining = state
-        .rules
-        .list_owned_by(&removed.owner_user_id)
-        .await
-        .into_iter()
-        .filter(|r| r.client_id == removed.client_id)
-        .count();
-    if let Err(e) = state
-        .owner_caps
-        .gc_after_rule_removed(&removed.client_id, owner.as_str(), rules_remaining)
-        .await
-    {
-        warn!(
-            event = "owner_cap.gc_sweep_failed",
-            rule_id = %rule_id,
-            client_name = %removed.client_name,
-            owner_user_id = %owner,
-            error = %e,
-        );
-    }
     Ok(removed)
 }
 
@@ -1718,7 +1708,6 @@ pub fn render_rules_text(rules: &[Rule]) -> String {
             crate::rules::RuleState::Pending => "pending".to_string(),
             crate::rules::RuleState::Active => "active".to_string(),
             crate::rules::RuleState::Failed { reason } => format!("failed:{reason}"),
-            crate::rules::RuleState::Removed => "removed".to_string(),
         };
         let _ = writeln!(
             s,
@@ -1920,5 +1909,169 @@ mod tests {
     fn client_address_rejects_urls_and_host_ports() {
         assert!(validate_client_address("https://edge.example.com").is_err());
         assert!(validate_client_address("edge.example.com:8443").is_err());
+    }
+
+    // ---- 016 US2 DELTA(4) / FR-011: no delete-on-send-failure ----
+    //
+    // The black-box characterization pin (characterization_status.rs,
+    // push_racing_stream_teardown_matches_known_arms) cannot separate
+    // the pre-flight reject from the send-failure arm, so the arm's
+    // semantics are enforced here deterministically: register a session
+    // whose outbound receiver is already dropped — `handles()` passes,
+    // the wire send fails — and the just-persisted rule must SURVIVE
+    // as durable Pending (both in-memory and SQLite) for the reconnect
+    // replay to pick up.
+
+    mod send_failure {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use tokio::sync::Mutex;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::clients::{ConnectedClients, StatusWaiters};
+        use crate::rules::RuleState;
+        use crate::state::AppState;
+        use crate::store::Store;
+        use crate::store::operator_store::SqliteOperatorStore;
+        use crate::store::token_store::SqliteTokenStore;
+        use portunus_core::{ClientId, ClientName, PortRange};
+
+        fn superadmin() -> portunus_auth::OperatorIdentity {
+            portunus_auth::OperatorIdentity {
+                // `_legacy` is the user row `bootstrap_legacy_superadmin`
+                // mints — rules.owner_user_id carries an FK to users.
+                user_id: portunus_auth::UserId::reserved("_legacy"),
+                role: portunus_auth::OperatorRole::Superadmin,
+            }
+        }
+
+        /// Temp-backed AppState with one registered client whose
+        /// outbound receiver is DROPPED (send always fails). Returns
+        /// the tempdir guard alongside so the SQLite dir outlives the
+        /// test body.
+        async fn state_with_dead_session(
+            name: &str,
+        ) -> (tempfile::TempDir, Arc<AppState>, ClientId) {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(dir.path()).unwrap());
+            let tokens = Arc::new(SqliteTokenStore::new(Arc::clone(&store)));
+            let operator_store = Arc::new(SqliteOperatorStore::new(Arc::clone(&store)));
+            operator_store
+                .bootstrap_legacy_superadmin("test-token")
+                .unwrap();
+            let state = Arc::new(
+                AppState::new(
+                    tokens,
+                    operator_store,
+                    ConnectedClients::default(),
+                    None,
+                    0,
+                    "deadbeef",
+                    include_str!("../advertised/testdata/san_fixture.pem"),
+                    16,
+                    store,
+                )
+                .unwrap(),
+            );
+            let client_name = ClientName::new(name.to_string()).unwrap();
+            let client_id = ClientId::new();
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let waiters: StatusWaiters = Arc::new(Mutex::new(HashMap::new()));
+            state
+                .clients
+                .register(
+                    client_id,
+                    client_name,
+                    None,
+                    CancellationToken::new(),
+                    tx,
+                    waiters,
+                )
+                .await;
+            drop(rx);
+            (dir, state, client_id)
+        }
+
+        fn assert_single_pending(state: &AppState, listen_port: u16) {
+            let persisted = state.rule_store.list_rules().unwrap();
+            assert_eq!(
+                persisted.len(),
+                1,
+                "send-failure must NOT delete the persisted rule (FR-011)"
+            );
+            assert_eq!(persisted[0].listen_port, listen_port);
+            assert_eq!(persisted[0].state, RuleState::Pending);
+        }
+
+        #[tokio::test]
+        async fn send_failure_keeps_rule_pending_single_target() {
+            let (_dir, state, client_id) = state_with_dead_session("edge-sf1").await;
+
+            let err = super::super::push_rule(
+                &state,
+                &superadmin(),
+                "edge-sf1",
+                PortRange::single(41100),
+                "10.0.0.9",
+                PortRange::single(9100),
+                "tcp",
+                None,
+                16,
+                Duration::from_millis(200),
+            )
+            .await
+            .expect_err("send into dropped receiver cannot succeed");
+            assert_eq!(err.code(), "client_not_connected");
+
+            assert_single_pending(&state, 41100);
+            let in_memory = state.rules.list(Some(&client_id)).await;
+            assert_eq!(
+                in_memory.len(),
+                1,
+                "in-memory index must keep the Pending rule for replay"
+            );
+            assert_eq!(in_memory[0].state, RuleState::Pending);
+        }
+
+        #[tokio::test]
+        async fn send_failure_keeps_rule_pending_multi_target() {
+            let (_dir, state, client_id) = state_with_dead_session("edge-sf2").await;
+
+            let err = super::super::push_rule_multi_target(
+                &state,
+                &superadmin(),
+                ClientName::new("edge-sf2".to_string()).unwrap(),
+                PortRange::single(41101),
+                vec![
+                    portunus_core::RuleTarget {
+                        host: "10.0.0.9".into(),
+                        port: 9101,
+                        priority: 0,
+                        proxy_protocol: None,
+                    },
+                    portunus_core::RuleTarget {
+                        host: "10.0.0.10".into(),
+                        port: 9102,
+                        priority: 1,
+                        proxy_protocol: None,
+                    },
+                ],
+                None,
+                crate::rules::Protocol::Tcp,
+                None,
+                16,
+                Duration::from_millis(200),
+                None,
+                None,
+            )
+            .await
+            .expect_err("send into dropped receiver cannot succeed");
+            assert_eq!(err.code(), "client_not_connected");
+
+            assert_single_pending(&state, 41101);
+            assert_eq!(state.rules.list(Some(&client_id)).await.len(), 1);
+        }
     }
 }

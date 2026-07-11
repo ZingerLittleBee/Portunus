@@ -12,6 +12,7 @@
 pub mod advertised;
 pub mod clients;
 pub mod data_dir;
+pub mod deployment;
 pub mod grpc;
 pub mod metrics;
 pub mod operator;

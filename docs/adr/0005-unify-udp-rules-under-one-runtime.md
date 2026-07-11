@@ -1,0 +1,13 @@
+---
+status: accepted
+---
+
+# Unify UDP Rules under one runtime
+
+Every single-target and multi-target UDP Rule runs through `UdpRuleRuntime`. The runtime retains every successfully bound listener socket from activation until shutdown, owns one Rule-wide `UdpFlowRegistry` keyed by `(listen_port, source_addr)`, and emits Activated only after the complete runtime has started. The deferred multi-target adapter that probe-binds, drops its sockets, and re-binds after activation is removed.
+
+Upstream choice is represented by a closed, strongly validated enum rather than a trait or a collection of optional fields. The single-target variant maps listen and target ranges by offset without allocating failover state. The failover variant owns a non-empty ordered target set, health observations, optional probing, and per-target statistics. Selection runs only while creating a new flow; the existing-flow hot path remains target-agnostic, and the chosen upstream stays sticky for the flow lifetime.
+
+The centralized listener, demultiplexer, bandwidth shaping, quota accounting, Rule-wide cap, reaper, and failure supervisor apply to both variants. The runtime transitively owns health-probe work and every deferred cold-flow task: each listener keeps its cold-flow tasks in a joined task set and cannot report completion while any producer can still commit to the registry or enqueue a demultiplexer command. A cold-task panic becomes a typed listener failure rather than a detached-task log. Shutdown first stops probes and new listener work, cancels and joins cold-flow construction, stops the reaper, drains the registry, and then shuts down the reply demultiplexer. Statistics and quota accounting stop last: ingestion keeps accepting counters until every producer — listeners, cold-flow tasks, and the demultiplexer — has stopped, then performs one final flush so bytes forwarded during teardown are still credited to statistics and quotas. No task may commit a flow after registry drain.
+
+Migration proceeds by first introducing the upstream-plan enum and multi-target cold-path selection behind the existing runtime, then adding characterization, parity, and shutdown tests, and only then routing multi-target Rules through it and deleting `failover_path::run_udp`, `run_listener_multi_target`, and the legacy per-listener flow-table helpers. Flow and failover counters are credited only after the reservation commits and the demultiplexer accepts the flow. Single-target operation adds no locks, allocations, health state, or dynamic dispatch to the established-flow path. The existing data-plane review gate of at most five percent regression applies, with dedicated single-target and multi-target UDP benchmarks.

@@ -159,6 +159,42 @@ impl OwnerCapService {
         Ok(removed)
     }
 
+    /// Cache-only eviction for cap rows already deleted inside a
+    /// retirement write transaction (016 FR-003: the persistent
+    /// `rate_limit_owner` row commits atomically with the rule rows, so
+    /// the store-side `delete` would see no row and leave the cache
+    /// stale). Returns `true` when an entry was actually evicted.
+    pub async fn evict_cache(&self, client_id: &ClientId, owner_id: &str) -> bool {
+        let mut guard = self.inner.cache.write().await;
+        let Some(per_client) = guard.get_mut(client_id) else {
+            return false;
+        };
+        let removed = per_client.remove(owner_id).is_some();
+        if per_client.is_empty() {
+            guard.remove(client_id);
+        }
+        if removed {
+            info!(
+                event = "owner_cap.evicted",
+                client_id = %client_id,
+                owner_id = %owner_id,
+            );
+        }
+        removed
+    }
+
+    /// Evict every cached envelope of `owner_id` across all clients —
+    /// user-delete retirement, where the transaction dropped the owner's
+    /// whole `rate_limit_owner` row set (including orphan caps on clients
+    /// with zero rules).
+    pub async fn evict_owner_cache_everywhere(&self, owner_id: &str) {
+        let mut guard = self.inner.cache.write().await;
+        guard.retain(|_, per_client| {
+            per_client.remove(owner_id);
+            !per_client.is_empty()
+        });
+    }
+
     /// Snapshot of one specific envelope. Used by `GET
     /// /v1/clients/{id}/owners/{owner_id}/rate-limit`.
     pub async fn get(&self, client_id: &ClientId, owner_id: &str) -> Option<OwnerRateLimitRow> {

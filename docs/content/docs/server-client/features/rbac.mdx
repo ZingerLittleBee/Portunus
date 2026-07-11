@@ -164,5 +164,10 @@ On user removal or grant revocation, identity flush commits **first**,
 then dependent rules are removed. A crash mid-cascade leaves a coherent
 identity state.
 
+Retirement also converges connected clients immediately: each retired
+rule is pushed to its client as a REMOVE, and if delivery fails the
+exact session is disconnected so the edge fails closed instead of
+forwarding on de-authorized ranges until reconnect.
+
 **Last-superadmin protection** refuses the removal that would orphan
 the cluster.
