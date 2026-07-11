@@ -46,12 +46,12 @@ priority order for a process reason: US4 (characterization) MUST land first
 
 - [ ] T010 [US1] Create the `deployment` module skeleton: `crates/portunus-server/src/deployment/mod.rs` (command surface per contracts/rule-deployment.md) and `deployment/retire.rs` with `RetireCause` + `CommittedRetirementBatch` types (data-model.md); register in `crates/portunus-server/src/lib.rs` and server state
 - [ ] T011 [US1] Single-transaction delete-set commit in `crates/portunus-server/src/store/operator_store.rs` + `store/rule_store.rs`: compute newly-unauthorized rules before the tx, commit grant mutation + rule rows + `rate_limit_owner` last-rule rows in one `with_write_tx`, return the batch (research.md R-004; outcome parity per FR-006 — keep the synthetic-identity mechanism internally)
-- [ ] T012 [US1] Retirement effects executor in `crates/portunus-server/src/deployment/retire.rs` + `clients.rs`: per-client ordered convergence — reject late status, remove overlap entry, drop aggregate/per-port stats, clear traffic-aggregator baseline, owner-cap runtime update, send REMOVE, confirm-or-exact-session-disconnect; idempotent already-retired outcome (FR-016)
+- [ ] T012 [US1] Retirement effects executor in `crates/portunus-server/src/deployment/retire.rs` + `clients.rs`: per-client ordered convergence — reject late status, remove overlap entry, drop aggregate/per-port stats, clear traffic-aggregator baseline, owner-cap runtime update, send REMOVE, confirm-or-exact-session-disconnect; idempotent already-retired outcome (FR-016); record typed cause + delivery outcome as audit-grade tracing (ADR 0004, Constitution IV)
 - [ ] T013 [US1] Rewire manual delete in `crates/portunus-server/src/operator/cli.rs` (`remove_rule`) onto `deployment::retire`, preserving the 404/exit-8 contract (contracts/operator-v1-invariance.md)
 - [ ] T014 [US1] Rewire grant-revoke cascade in `crates/portunus-server/src/operator/grants.rs` onto delete-set + single tx + batch handoff
 - [ ] T015 [US1] Rewire user-delete cascade in `crates/portunus-server/src/operator/users.rs` onto the same path
-- [ ] T016 [US1] Flip characterization: update `characterization_retirement.rs` + `characterization_grants.rs` `DELTA(1)`/`DELTA(6)` pins to the new contract in the same change as T012–T015; add three-path parity assertions (SC-002)
-- [ ] T017 [US1] e2e delta test in `crates/portunus-e2e/tests/`: revoke grant → connected client stops accepting on the range ≤5 s (SC-001); restart-between-commit-and-convergence hydration case (spec Edge Cases)
+- [ ] T016 [US1] Flip characterization test-first: rewrite the `DELTA(1)`/`DELTA(6)` pins in `characterization_retirement.rs` + `characterization_grants.rs` to the new contract and see them fail (red) BEFORE landing T012–T015 in the same change (Constitution III); add three-path parity assertions (SC-002)
+- [ ] T017 [US1] e2e delta test in `crates/portunus-e2e/tests/`: revoke grant → connected client stops accepting on the range ≤5 s (SC-001); restart-between-commit-and-convergence hydration case; offline client's rules retired while disconnected receive no stale rules on later reconnect (US1 AS3)
 
 **Checkpoint**: US1 deliverable alone = the authorization-leak fix. MVP = Phases 1–4.
 
@@ -68,7 +68,7 @@ priority order for a process reason: US4 (characterization) MUST land first
 - [ ] T022 [US2] Remove delete-on-send-failure in `crates/portunus-server/src/operator/cli.rs` (both push paths): rule stays Pending on send error
 - [ ] T023 [US2] Per-client overlap serialization: move overlap-check + durable reservation behind a per-client guard in `crates/portunus-server/src/deployment/mod.rs` (seam at `rules.rs` `push_range`)
 - [ ] T024 [US2] Stats-ingestion gate in `crates/portunus-server/src/grpc/service.rs` (StatsReport path): reject unknown rule id / client mismatch before aggregator or cache writes; no `_unknown`-owner fallback series (delta 5)
-- [ ] T025 [US2] Flip characterization: update `characterization_status.rs` `DELTA(2)`/`DELTA(3)`/`DELTA(4)` pins in the same change as T020–T022; add randomized delay/reorder race suite via the control client (SC-003); stats-gate delta test for T024
+- [ ] T025 [US2] Flip characterization test-first: rewrite the `DELTA(2)`/`DELTA(3)`/`DELTA(4)` pins in `characterization_status.rs` to the new contract and see them fail (red) BEFORE landing T020–T022 in the same change (Constitution III); add randomized delay/reorder race suite via the control client (SC-003); concurrent overlapping-push race test (US2 AS4, exercises T023); stats-gate delta test for T024
 
 **Checkpoint**: status integrity deliverable; `/v1` suite untouched except delta tests.
 
@@ -82,7 +82,7 @@ priority order for a process reason: US4 (characterization) MUST land first
 - [ ] T027 [US3] New `crates/portunus-server/src/store/client_store.rs`: roster + credential access; rewire bearer authentication reads onto `client_credentials` (hash-only, unchanged externally)
 - [ ] T028 [US3] FR-017 interim flow in `crates/portunus-server/src/store/enrollment_store.rs` + `grpc/enrollment.rs`: redeem/rotation mints next generation directly Active, revokes prior Active in the same tx, advances counter + fence, keeps immediate-disconnect (research.md R-006)
 - [ ] T029 [US3] Cut over remaining `client_tokens` readers/writers (grep-verified sweep incl. Makefile/scripts), then V015 migration `store/migrations/V015__drop_client_tokens.sql`
-- [ ] T030 [US3] Migration tests in `crates/portunus-server/tests/migration_roster.rs` on the T001 fixture: idempotency (run twice), interrupted-migration restart, auth round-trip before/between/after V014–V015 (SC-004); confirm `characterization_enrollment.rs` still passes unmodified (behavior-preserving)
+- [ ] T030 [US3] Migration tests in `crates/portunus-server/tests/migration_roster.rs` on the T001 fixture: idempotency (run twice), interrupted-migration restart, auth round-trip before/between/after V014–V015 (SC-004); assert no reference targets `client_credentials` (FR-014) and billing-only client ids gain no roster row; confirm `characterization_enrollment.rs` still passes unmodified (behavior-preserving)
 
 **Checkpoint**: schema foundation ready for the staged-enrollment slice.
 
