@@ -14,13 +14,13 @@ priority order for a process reason: US4 (characterization) MUST land first
 
 ## Phase 1: Setup (test infrastructure scaffolding)
 
-- [ ] T001 [P] Create test-support module `crates/portunus-server/tests/common/mod.rs` with a fixture builder that produces a pre-upgrade `state.db` (active + revoked clients, duplicate display names, billing-only client ids in `traffic_samples_*`)
-- [ ] T002 [P] Scaffold the in-process gRPC test control client in `crates/portunus-server/tests/common/control_client.rs`: real tonic channel over loopback TLS with pinned cert, Hello/Welcome handshake, receive `RuleUpdate`, send `RuleStatus`
+- [X] T001 [P] Create test-support module `crates/portunus-server/tests/common/mod.rs` with a fixture builder that produces a pre-upgrade `state.db` (active + revoked clients, duplicate display names, billing-only client ids in `traffic_samples_*`)
+- [X] T002 [P] Scaffold the in-process gRPC test control client in `crates/portunus-server/tests/common/control_client.rs`: real tonic channel over loopback TLS with pinned cert, Hello/Welcome handshake, receive `RuleUpdate`, send `RuleStatus`
 
 ## Phase 2: Foundational (blocking prerequisites)
 
-- [ ] T003 Finish the test control client in `crates/portunus-server/tests/common/control_client.rs`: craft `RuleStatus` with arbitrary `request_id`, helpers for delayed/reordered status delivery, deterministic control-stream close (for the send-failure scenario, research.md R-007)
-- [ ] T004 [P] In-process server harness in `crates/portunus-server/tests/common/mod.rs`: boot the gRPC + operator listeners on loopback with a temp data dir, returning operator HTTP handle + enrollment helpers
+- [X] T003 Finish the test control client in `crates/portunus-server/tests/common/control_client.rs`: craft `RuleStatus` with arbitrary `request_id`, helpers for delayed/reordered status delivery, deterministic control-stream close (for the send-failure scenario, research.md R-007)
+- [X] T004 [P] In-process server harness in `crates/portunus-server/tests/common/mod.rs`: boot the gRPC + operator listeners on loopback with a temp data dir, returning operator HTTP handle + enrollment helpers
 
 **Checkpoint**: harness can enroll a test client, push a rule via `/v1`, and observe/craft status frames.
 
@@ -30,11 +30,11 @@ priority order for a process reason: US4 (characterization) MUST land first
 
 **Independent test**: suite passes against the unmodified codebase; altering any pinned behavior fails it.
 
-- [ ] T005 [P] [US4] `crates/portunus-server/tests/characterization_retirement.rs`: pin all three retirement paths as they are today — manual delete does full cleanup and returns 404/exit-8 for absent rules; grant-revoke and user-delete cascades delete store+memory only (no client notify, no stats/owner-cap cleanup) — mark the pinned gaps with `// DELTA(1|6)` comments
-- [ ] T006 [P] [US4] `crates/portunus-server/tests/characterization_status.rs`: pin today's status handling — unsolicited status matched by `rule_id`+`client_id` only (stale ack applied — `DELTA(2)`), Active-only reconnect replay (`DELTA(3)`), delete-on-send-failure (`DELTA(4)`), ack-timeout keeps Pending (stays pinned, no delta)
-- [ ] T007 [P] [US4] `crates/portunus-server/tests/characterization_grants.rs`: pin grant-race and cascade outcomes — which rules survive a revoke for User- and superadmin-owned rules (synthetic-identity outcome), non-atomic commit window tolerated as pinned behavior
-- [ ] T008 [P] [US4] `crates/portunus-server/tests/characterization_enrollment.rs`: pin redeem/rotation recovery — break-at-redeem token overwrite + immediate disconnect, response-loss recovery via reissue, deleted-id re-materialization (stays pinned this slice per research.md R-006)
-- [ ] T009 [US4] `crates/portunus-e2e/tests/`: process-level pin — grant revoke leaves the client forwarding today (`DELTA(1)` marker), manual delete stops it; reuse existing spawn_server/spawn_client harness
+- [X] T005 [P] [US4] `crates/portunus-server/tests/characterization_retirement.rs`: pin all three retirement paths as they are today — manual delete does full cleanup and returns 404/exit-8 for absent rules; grant-revoke and user-delete cascades delete store+memory only (no client notify, no stats/owner-cap cleanup) — mark the pinned gaps with `// DELTA(1|6)` comments
+- [X] T006 [P] [US4] `crates/portunus-server/tests/characterization_status.rs`: pin today's status handling — unsolicited status matched by `rule_id`+`client_id` only (stale ack applied — `DELTA(2)`), Active-only reconnect replay (`DELTA(3)`), delete-on-send-failure (`DELTA(4)`), ack-timeout keeps Pending (stays pinned, no delta)
+- [X] T007 [P] [US4] `crates/portunus-server/tests/characterization_grants.rs`: pin grant-race and cascade outcomes — which rules survive a revoke for User- and superadmin-owned rules (synthetic-identity outcome), non-atomic commit window tolerated as pinned behavior
+- [X] T008 [P] [US4] `crates/portunus-server/tests/characterization_enrollment.rs`: pin redeem/rotation recovery — break-at-redeem token overwrite + immediate disconnect, response-loss recovery via reissue, deleted-id re-materialization (stays pinned this slice per research.md R-006)
+- [X] T009 [US4] `crates/portunus-e2e/tests/`: process-level pin — grant revoke leaves the client forwarding today (`DELTA(1)` marker), manual delete stops it; reuse existing spawn_server/spawn_client harness
 
 **Checkpoint**: `cargo test -p portunus-server --tests` + `cargo test -p portunus-e2e` green on unmodified production code. Commit before any production change.
 
