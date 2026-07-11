@@ -78,11 +78,11 @@ priority order for a process reason: US4 (characterization) MUST land first
 
 **Independent test**: acceptance scenarios US3 AS1–AS4; SC-004 via T030.
 
-- [ ] T026 [US3] V014 migration `crates/portunus-server/src/store/migrations/V014__roster_credentials_split.sql` per contracts/migration-roster-split.md (create `clients` + `client_credentials`, partial unique indexes, backfill, keep `client_tokens`)
-- [ ] T027 [US3] New `crates/portunus-server/src/store/client_store.rs`: roster + credential access; rewire bearer authentication reads onto `client_credentials` (hash-only, unchanged externally)
-- [ ] T028 [US3] FR-017 interim flow in `crates/portunus-server/src/store/enrollment_store.rs` + `grpc/enrollment.rs`: redeem/rotation mints next generation directly Active, revokes prior Active in the same tx, advances counter + fence, keeps immediate-disconnect (research.md R-006)
-- [ ] T029 [US3] Cut over remaining `client_tokens` readers/writers (grep-verified sweep incl. Makefile/scripts), then V015 migration `store/migrations/V015__drop_client_tokens.sql`
-- [ ] T030 [US3] Migration tests in `crates/portunus-server/tests/migration_roster.rs` on the T001 fixture: idempotency (run twice), interrupted-migration restart, auth round-trip before/between/after V014–V015 (SC-004); assert no reference targets `client_credentials` (FR-014) and billing-only client ids gain no roster row; confirm `characterization_enrollment.rs` still passes unmodified (behavior-preserving)
+- [X] T026 [US3] V014 migration `crates/portunus-server/src/store/migrations/V014__roster_credentials_split.sql` per contracts/migration-roster-split.md (create `clients` + `client_credentials`, partial unique indexes, backfill, keep `client_tokens`)
+- [X] T027 [US3] New `crates/portunus-server/src/store/client_store.rs`: roster + credential access; rewire bearer authentication reads onto `client_credentials` (hash-only, unchanged externally)
+- [X] T028 [US3] FR-017 interim flow in `crates/portunus-server/src/store/enrollment_store.rs` + `grpc/enrollment.rs`: redeem/rotation mints next generation directly Active, revokes prior Active in the same tx, advances counter + fence, keeps immediate-disconnect (research.md R-006)
+- [X] T029 [US3] Cut over remaining `client_tokens` readers/writers (grep-verified sweep incl. Makefile/scripts), then V015 migration `store/migrations/V015__drop_client_tokens.sql`
+- [X] T030 [US3] Migration tests in `crates/portunus-server/tests/migration_roster.rs` on the T001 fixture: idempotency (run twice), interrupted-migration restart, auth round-trip before/between/after V014–V015 (SC-004); assert no reference targets `client_credentials` (FR-014) and billing-only client ids gain no roster row; confirm `characterization_enrollment.rs` still passes unmodified (behavior-preserving)
 
 **Checkpoint**: schema foundation ready for the staged-enrollment slice.
 

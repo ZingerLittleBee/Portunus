@@ -1,7 +1,11 @@
 //! 008-sqlite-storage T043 — SQLite-backed `Authenticator`.
 //!
-//! Replaces `portunus_auth::file_store::FileTokenStore`. Schema lives in
-//! the `client_tokens` table (V001). All mutations go through a single
+//! Replaces `portunus_auth::file_store::FileTokenStore`. Since 016 US3
+//! (ADR 0008) the schema is the split `clients` roster +
+//! `client_credentials` generation table (V015); the public API is
+//! unchanged from the `client_tokens` era — `ProvisionedClient` views
+//! project the CURRENT credential generation (`next_generation - 1`)
+//! onto the old issued/revoked shape. All mutations go through a single
 //! BEGIN IMMEDIATE write transaction; reads pull from a pooled
 //! connection.
 //!
@@ -45,9 +49,11 @@ impl SqliteTokenStore {
         self.store.with_conn(|c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT client_id, client_name, issued_at, revoked_at, client_address \
-                     FROM client_tokens \
-                     ORDER BY client_name ASC",
+                    "SELECT c.client_id, c.client_name, cr.issued_at, cr.revoked_at, c.client_address \
+                     FROM clients c \
+                     JOIN client_credentials cr \
+                       ON cr.client_id = c.client_id AND cr.generation = c.next_generation - 1 \
+                     ORDER BY c.client_name ASC",
                 )
                 .map_err(map_rusqlite)?;
             let rows = stmt
@@ -64,10 +70,10 @@ impl SqliteTokenStore {
             for r in rows {
                 let (id, name, issued, revoked, client_address) = r.map_err(map_rusqlite)?;
                 let client_id = id.parse::<ClientId>().map_err(|e| StoreError::Internal {
-                    message: format!("client_tokens has invalid client_id: {e}"),
+                    message: format!("clients has invalid client_id: {e}"),
                 })?;
                 let client_name = ClientName::new(name).map_err(|e| StoreError::Internal {
-                    message: format!("client_tokens has invalid client_name: {e}"),
+                    message: format!("clients has invalid client_name: {e}"),
                 })?;
                 let issued_at = parse_ts(&issued)?;
                 let revoked_at = revoked.map(|s| parse_ts(&s)).transpose()?;
@@ -108,20 +114,14 @@ impl SqliteTokenStore {
 
         self.store
             .with_write_tx(|tx| {
-                tx.execute(
-                    "INSERT INTO client_tokens \
-                     (client_id, client_name, token_hash, issued_at, revoked_at, client_address) \
-                     VALUES (?, ?, ?, ?, NULL, ?)",
-                    rusqlite::params![
-                        client_id,
-                        name.as_str(),
-                        hash_hex,
-                        issued_at,
-                        client_address
-                    ],
+                crate::store::client_store::insert_new_client(
+                    tx,
+                    &client_id,
+                    name.as_str(),
+                    client_address,
+                    &hash_hex,
+                    &issued_at,
                 )
-                .map_err(map_rusqlite)?;
-                Ok(())
             })
             .map_err(store_err_to_auth)?;
         Ok(token)
@@ -158,12 +158,23 @@ impl Authenticator for SqliteTokenStore {
         // avoid leaky timing across (present vs absent) regardless of the
         // SQL planner's index choice. ≤100 rows expected — this is the
         // same shape the file store used.
+        //
+        // Only the CURRENT generation per client enters the scan (one row
+        // per client, same cardinality as the pre-split table): a token
+        // superseded by rotation is NotFound, exactly as when the rotation
+        // overwrote the hash in place; Revoked is reserved for the current
+        // credential of a revoked client (SC-004 behavior preservation).
         let result = self
             .store
             .with_conn(|c| {
                 let mut stmt = c
                     .prepare(
-                        "SELECT client_id, client_name, token_hash, revoked_at FROM client_tokens",
+                        "SELECT c.client_id, c.client_name, cr.token_hash, \
+                                CASE WHEN cr.state = 'active' AND c.status = 'active' \
+                                     THEN NULL ELSE 'revoked' END \
+                         FROM client_credentials cr \
+                         JOIN clients c ON c.client_id = cr.client_id \
+                                       AND cr.generation = c.next_generation - 1",
                     )
                     .map_err(map_rusqlite)?;
                 let rows = stmt
@@ -194,10 +205,10 @@ impl Authenticator for SqliteTokenStore {
             Some((_, _, Some(_))) => Err(AuthError::Failed(AuthFailureReason::Revoked)),
             Some((id, name, None)) => {
                 let client_id = id.parse::<ClientId>().map_err(|e| {
-                    AuthError::StoreCorrupt(format!("client_tokens invalid client_id: {e}"))
+                    AuthError::StoreCorrupt(format!("clients invalid client_id: {e}"))
                 })?;
                 let client_name = ClientName::new(name).map_err(|e| {
-                    AuthError::StoreCorrupt(format!("client_tokens invalid client_name: {e}"))
+                    AuthError::StoreCorrupt(format!("clients invalid client_name: {e}"))
                 })?;
                 Ok(ClientIdentity {
                     client_id,
@@ -215,12 +226,7 @@ impl Authenticator for SqliteTokenStore {
         let now = Utc::now().to_rfc3339();
         self.store
             .with_write_tx(|tx| {
-                tx.execute(
-                    "UPDATE client_tokens SET revoked_at = ? \
-                     WHERE client_name = ? AND revoked_at IS NULL",
-                    rusqlite::params![now, name.as_str()],
-                )
-                .map_err(map_rusqlite)?;
+                crate::store::client_store::revoke_by_name(tx, name.as_str(), &now)?;
                 Ok(())
             })
             .map_err(store_err_to_auth)?;
@@ -254,7 +260,7 @@ impl SqliteTokenStore {
     ) -> Result<UpdateClientOutcome, StoreError> {
         let rows = self.store.with_write_tx(|tx| {
             tx.execute(
-                "UPDATE client_tokens SET client_address = ? WHERE client_name = ?",
+                "UPDATE clients SET client_address = ? WHERE client_name = ?",
                 rusqlite::params![client_address, name.as_str()],
             )
             .map_err(map_rusqlite)
@@ -272,26 +278,27 @@ impl SqliteTokenStore {
     /// still live; the caller is expected to `revoke()` first.
     pub fn delete_revoked(&self, name: &ClientName) -> Result<DeleteOutcome, StoreError> {
         self.store.with_write_tx(|tx| {
-            let revoked_at: Option<Option<String>> = match tx.query_row(
-                "SELECT revoked_at FROM client_tokens WHERE client_name = ?",
+            let status: Option<String> = match tx.query_row(
+                "SELECT status FROM clients WHERE client_name = ?",
                 rusqlite::params![name.as_str()],
-                |r| r.get::<_, Option<String>>(0),
+                |r| r.get(0),
             ) {
                 Ok(v) => Some(v),
                 Err(rusqlite::Error::QueryReturnedNoRows) => None,
                 Err(e) => return Err(map_rusqlite(e)),
             };
-            match revoked_at {
+            match status.as_deref() {
                 None => Ok(DeleteOutcome::NotFound),
-                Some(None) => Ok(DeleteOutcome::StillActive),
-                Some(Some(_)) => {
+                Some("revoked") => {
+                    // Credentials go with the roster row (FK CASCADE).
                     tx.execute(
-                        "DELETE FROM client_tokens WHERE client_name = ?",
+                        "DELETE FROM clients WHERE client_name = ?",
                         rusqlite::params![name.as_str()],
                     )
                     .map_err(map_rusqlite)?;
                     Ok(DeleteOutcome::Deleted)
                 }
+                Some(_) => Ok(DeleteOutcome::StillActive),
             }
         })
     }
@@ -309,7 +316,7 @@ impl SqliteTokenStore {
         let rows = self.store.with_write_tx(|tx| {
             let n = tx
                 .execute(
-                    "UPDATE client_tokens SET client_name = ? WHERE client_id = ?",
+                    "UPDATE clients SET client_name = ? WHERE client_id = ?",
                     rusqlite::params![new_name.as_str(), client_id.to_string()],
                 )
                 .map_err(map_rusqlite)?;
@@ -339,12 +346,7 @@ impl SqliteTokenStore {
     pub fn revoke_by_id(&self, client_id: ClientId) -> Result<usize, StoreError> {
         let now = Utc::now().to_rfc3339();
         self.store.with_write_tx(|tx| {
-            tx.execute(
-                "UPDATE client_tokens SET revoked_at = ? \
-                 WHERE client_id = ? AND revoked_at IS NULL",
-                rusqlite::params![now, client_id.to_string()],
-            )
-            .map_err(map_rusqlite)
+            crate::store::client_store::revoke_by_id(tx, &client_id.to_string(), &now)
         })
     }
 
@@ -356,7 +358,7 @@ impl SqliteTokenStore {
     ) -> Result<UpdateClientOutcome, StoreError> {
         let rows = self.store.with_write_tx(|tx| {
             tx.execute(
-                "UPDATE client_tokens SET client_address = ? WHERE client_id = ?",
+                "UPDATE clients SET client_address = ? WHERE client_id = ?",
                 rusqlite::params![client_address, client_id.to_string()],
             )
             .map_err(map_rusqlite)
@@ -373,26 +375,26 @@ impl SqliteTokenStore {
     /// first), mirroring [`Self::delete_revoked`].
     pub fn delete_revoked_by_id(&self, client_id: ClientId) -> Result<DeleteOutcome, StoreError> {
         self.store.with_write_tx(|tx| {
-            let revoked_at: Option<Option<String>> = match tx.query_row(
-                "SELECT revoked_at FROM client_tokens WHERE client_id = ?",
+            let status: Option<String> = match tx.query_row(
+                "SELECT status FROM clients WHERE client_id = ?",
                 rusqlite::params![client_id.to_string()],
-                |r| r.get::<_, Option<String>>(0),
+                |r| r.get(0),
             ) {
                 Ok(v) => Some(v),
                 Err(rusqlite::Error::QueryReturnedNoRows) => None,
                 Err(e) => return Err(map_rusqlite(e)),
             };
-            match revoked_at {
+            match status.as_deref() {
                 None => Ok(DeleteOutcome::NotFound),
-                Some(None) => Ok(DeleteOutcome::StillActive),
-                Some(Some(_)) => {
+                Some("revoked") => {
                     tx.execute(
-                        "DELETE FROM client_tokens WHERE client_id = ?",
+                        "DELETE FROM clients WHERE client_id = ?",
                         rusqlite::params![client_id.to_string()],
                     )
                     .map_err(map_rusqlite)?;
                     Ok(DeleteOutcome::Deleted)
                 }
+                Some(_) => Ok(DeleteOutcome::StillActive),
             }
         })
     }
@@ -404,8 +406,11 @@ impl SqliteTokenStore {
         self.store.with_conn(|c| {
             let row = c
                 .query_row(
-                    "SELECT client_id, client_name, issued_at, revoked_at, client_address \
-                     FROM client_tokens WHERE client_id = ?",
+                    "SELECT c.client_id, c.client_name, cr.issued_at, cr.revoked_at, c.client_address \
+                     FROM clients c \
+                     JOIN client_credentials cr \
+                       ON cr.client_id = c.client_id AND cr.generation = c.next_generation - 1 \
+                     WHERE c.client_id = ?",
                     rusqlite::params![client_id.to_string()],
                     |r| {
                         let id: String = r.get(0)?;
@@ -425,10 +430,10 @@ impl SqliteTokenStore {
                 return Ok(None);
             };
             let client_id = id.parse::<ClientId>().map_err(|e| StoreError::Internal {
-                message: format!("client_tokens has invalid client_id: {e}"),
+                message: format!("clients has invalid client_id: {e}"),
             })?;
             let client_name = ClientName::new(name).map_err(|e| StoreError::Internal {
-                message: format!("client_tokens has invalid client_name: {e}"),
+                message: format!("clients has invalid client_name: {e}"),
             })?;
             Ok(Some(ProvisionedClient {
                 client_id,
