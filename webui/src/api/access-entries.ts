@@ -334,11 +334,12 @@ export interface UpdateAccessEntryInput {
 }
 
 function grantShapeChanged(input: UpdateAccessEntryInput): boolean {
+  const nextProtocols = new Set(input.protocols);
   return (
     input.old.listen_port_start !== input.listen_port_start ||
     input.old.listen_port_end !== input.listen_port_end ||
     input.old.protocols.length !== input.protocols.length ||
-    input.old.protocols.some((p) => !input.protocols.includes(p))
+    input.old.protocols.some((protocol) => !nextProtocols.has(protocol))
   );
 }
 

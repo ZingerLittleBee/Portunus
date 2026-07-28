@@ -1,7 +1,11 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, waitFor } from "@testing-library/react";
-import { useCreateAccessEntry, useDeleteAccessEntry } from "./access-entries";
+import {
+  useCreateAccessEntry,
+  useDeleteAccessEntry,
+  useUpdateAccessEntry,
+} from "./access-entries";
 import type { ReactNode } from "react";
 import { createElement } from "react";
 
@@ -114,5 +118,82 @@ describe("useDeleteAccessEntry", () => {
 
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("useUpdateAccessEntry", () => {
+  it("does not recreate the grant when only protocol order changes", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonRes({ error: { code: "not_found", message: "" } }, 404),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(() => useUpdateAccessEntry("alice"), {
+      wrapper: wrapper(qc),
+    });
+    result.current.mutate({
+      user_id: "alice",
+      client_id: "01JCLIENTEDGE000000000000",
+      client_name: "edge",
+      grant_id: "g1",
+      old: {
+        listen_port_start: 1000,
+        listen_port_end: 2000,
+        protocols: ["tcp", "udp"],
+      },
+      listen_port_start: 1000,
+      listen_port_end: 2000,
+      protocols: ["udp", "tcp"],
+    });
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toContain("/rate-limit");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("DELETE");
+  });
+
+  it("recreates the grant when the protocol set changes", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonRes({ grant_id: "g1" }))
+      .mockResolvedValueOnce(
+        jsonRes({
+          grant_id: "g2",
+          user_id: "alice",
+          client: "edge",
+          listen_port_start: 1000,
+          listen_port_end: 2000,
+          protocols: ["udp"],
+          note: null,
+          created_at: "x",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonRes({ error: { code: "not_found", message: "" } }, 404),
+      );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(() => useUpdateAccessEntry("alice"), {
+      wrapper: wrapper(qc),
+    });
+    result.current.mutate({
+      user_id: "alice",
+      client_id: "01JCLIENTEDGE000000000000",
+      client_name: "edge",
+      grant_id: "g1",
+      old: {
+        listen_port_start: 1000,
+        listen_port_end: 2000,
+        protocols: ["tcp"],
+      },
+      listen_port_start: 1000,
+      listen_port_end: 2000,
+      protocols: ["udp"],
+    });
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("DELETE");
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe("POST");
+    expect(fetchMock.mock.calls[2]?.[1]?.method).toBe("DELETE");
   });
 });
