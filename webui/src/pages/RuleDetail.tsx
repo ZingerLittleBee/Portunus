@@ -163,7 +163,7 @@ function TargetsTable({
                 ? new Date(stats.last_failure_at_unix_ms).toLocaleString()
                 : "—";
             return (
-              <tr key={`${target.host}:${target.port}-${idx}`} className="border-b">
+              <tr key={`${target.host}:${target.port}`} className="border-b">
                 <td className="px-2 py-2 font-mono">{idx}</td>
                 <td className="px-2 py-2 font-mono">{target.host}</td>
                 <td className="px-2 py-2 font-mono">{target.port}</td>
